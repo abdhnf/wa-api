@@ -77,6 +77,13 @@ export interface OutboundMessage {
    * pernah tersimpan sehingga nilai apa pun hanya akan jadi tebakan.
    */
   statusTimes?: Partial<Record<MessageStatus, number>>;
+  /**
+   * Awal jeda pacing yang SEDANG berjalan (epoch ms). Berbeda dengan
+   * `statusTimes.pacing` yang hanya mencatat pacing pertama: pesan yang
+   * ditahan lalu dipacing ulang mendapat nilai baru di sini. Dipakai panel
+   * untuk hitung mundur: sisa = pacingSince + jitterDelayMs - sekarang.
+   */
+  pacingSince?: number;
 }
 
 export interface QueueSessionStatus {
@@ -87,6 +94,8 @@ export interface QueueSessionStatus {
   pauseAll?: boolean;
   /** Asal jeda: `manual` (operator) atau `guard` (anti-ban). null bila tidak dijeda. */
   pauseSource?: 'manual' | 'guard' | null;
+  /** true = jeda hanya menahan pesan ber-batchId (jeda jam kirim); pesan satuan tetap jalan. */
+  pauseBatchOnly?: boolean;
   pendingCount: number;
   priorityPendingCount: number;
   vipPendingCount?: number; // Deprecated alias untuk backward compatibility

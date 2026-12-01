@@ -106,6 +106,28 @@ export const sendBulkSchema = z.object({
   message: 'Butuh messages[] (v2) atau recipients[] + text (v1)',
 });
 
+/**
+ * PATCH /sessions/:id/antiban/settings. Semua field opsional; minimal satu.
+ * `config` (penyetelan angka mentah) hanya untuk admin dan selalu berarti
+ * preset `custom`. `jamKirim` boleh untuk pemilik sesi.
+ */
+export const antiBanSettingsSchema = z.object({
+  preset: z.enum(['strict', 'balanced', 'broadcast', 'custom']).optional(),
+  config: z.record(z.unknown()).optional(),
+  jamKirim: z.object({
+    bypass: z.boolean().optional(),
+    // null = kembali ikut jendela preset.
+    jendela: z.object({
+      mulai: z.number().int().min(0).max(23),
+      selesai: z.number().int().min(0).max(24),
+    }).nullable().optional(),
+    pesanSatuanIkut: z.boolean().optional(),
+    batasPesanSatuanPerJam: z.number().int().min(0).max(1000).optional(),
+  }).strict().optional(),
+}).strict().refine((d) => d.preset !== undefined || d.config !== undefined || d.jamKirim !== undefined, {
+  message: 'Isi minimal salah satu: preset, config, atau jamKirim',
+});
+
 export const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),

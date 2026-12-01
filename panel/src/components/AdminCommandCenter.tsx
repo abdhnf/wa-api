@@ -1,18 +1,19 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  ShieldAlert, Zap, Pause, Play, RefreshCw, CheckCircle2, Clock,
-  XCircle, Search, Filter, ChevronLeft, ChevronRight, Loader2,
-  Users, Smartphone, Layers, AlertCircle, Trash2, CheckCheck
+  Pause, Play, RefreshCw, Clock, Search, Filter, ChevronLeft, ChevronRight,
+  Layers, Trash2, CheckCheck, ShieldAlert,
 } from 'lucide-react';
-import { MessageStatusBadge, JamStatus } from '../lib/messageStatus';
-import { type Session, type QueueItem } from '../dummyData';
+import { type Session } from '../dummyData';
 import {
   apiGetSessionMessages,
+  apiGetMessageStats,
   apiPauseBatch,
   apiResumeBatch,
   apiClearBatch,
-  apiGetBatchStatus
 } from '../api';
+import { QueueTable } from './QueueTable';
+import { adaYangBerjalan, type BarisAntrean } from '../lib/antrean';
+import { ConfirmDialog } from './ui/Modal';
 
 interface AdminCommandCenterProps {
   sessions: Session[];
@@ -24,6 +25,20 @@ interface BatchActionState {
   action: 'pause' | 'resume' | 'clear';
 }
 
+/** Filter status → parameter `status` backend (boleh daftar dipisah koma). */
+const FILTER_STATUS: { id: string; label: string; param?: string }[] = [
+  { id: 'all', label: 'Semua status' },
+  { id: 'active', label: 'Dalam antrean (queued, pending, pacing, sending)', param: 'queued,pending,pacing,sending' },
+  { id: 'pacing', label: 'Sedang jeda (pacing)', param: 'pacing' },
+  { id: 'sent', label: 'Terkirim ke server (sent)', param: 'sent' },
+  { id: 'delivered', label: 'Sampai ke penerima (delivered)', param: 'delivered' },
+  { id: 'read', label: 'Dibaca (read)', param: 'read' },
+  { id: 'failed', label: 'Gagal (failed, nomor salah)', param: 'failed,invalid_number,not_registered' },
+  { id: 'cancelled', label: 'Dibatalkan (cancelled)', param: 'cancelled' },
+];
+
+const sum = (by: Record<string, number> | undefined, keys: string[]) => keys.reduce((n, k) => n + (by?.[k] ?? 0), 0);
+
 export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions, showToast }) => {
   // `showToast` lewat ref: pemuat data tidak boleh bergantung pada identitas
   // prop, karena prop yang berubah tiap render + toast di jalur galat membentuk
@@ -31,61 +46,54 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
   const toastRef = useRef(showToast);
   useEffect(() => { toastRef.current = showToast; }, [showToast]);
 
-  const [messages, setMessages] = useState<any[]>([]);
+  const [messages, setMessages] = useState<BarisAntrean[]>([]);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [stats, setStats] = useState<{ total: number; byStatus: Record<string, number> } | null>(null);
 
-  // Filter states
+  // Filter
   const [selectedSessionId, setSelectedSessionId] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [batchFilter, setBatchFilter] = useState<string>('');
   const [phoneSearch, setPhoneSearch] = useState<string>('');
 
-  // Pagination states
+  // Paginasi
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(25);
 
-  // Action state
+  // Aksi batch
   const [actionLoading, setActionLoading] = useState(false);
   const [confirmModal, setConfirmModal] = useState<BatchActionState | null>(null);
 
-  // Fetch global messages
   const fetchGlobalQueue = useCallback(async () => {
     setLoading(true);
     try {
-      const offset = (page - 1) * limit;
-      const statusParam = selectedStatus === 'all'
-        ? undefined
-        : selectedStatus === 'active'
-        ? 'pending,pacing,sending'
-        : selectedStatus;
-
       const res = await apiGetSessionMessages(selectedSessionId || 'all', {
         limit,
-        offset,
-        status: statusParam,
+        offset: (page - 1) * limit,
+        status: FILTER_STATUS.find((f) => f.id === selectedStatus)?.param,
         batchId: batchFilter.trim() || undefined,
+        fields: 'lite',
       });
-
       if (res) {
-        if (typeof res.total === 'number') {
-          setTotalCount(res.total);
-        }
+        if (typeof res.total === 'number') setTotalCount(res.total);
+        if (typeof res.serverNow === 'number') setServerOffsetMs(res.serverNow - Date.now());
         if (Array.isArray(res.messages)) {
-          let list = res.messages;
-          if (phoneSearch.trim()) {
-            const q = phoneSearch.trim().toLowerCase();
-            list = list.filter((m: any) =>
-              (m.to && m.to.includes(q)) ||
-              (m.text && m.text.toLowerCase().includes(q)) ||
-              (m.batchId && m.batchId.toLowerCase().includes(q))
+          let list: BarisAntrean[] = res.messages;
+          const q = phoneSearch.trim().toLowerCase();
+          if (q) {
+            list = list.filter((m) =>
+              m.to?.includes(q) ||
+              m.text?.toLowerCase().includes(q) ||
+              m.batchId?.toLowerCase().includes(q),
             );
           }
           setMessages(list);
         }
       }
-    } catch (err: any) {
+    } catch (err) {
       console.error('Command center fetch error:', err);
       toastRef.current('Gagal memuat antrean global', 'error');
     } finally {
@@ -93,20 +101,38 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
     }
   }, [selectedSessionId, selectedStatus, batchFilter, phoneSearch, page, limit]);
 
-  useEffect(() => {
-    fetchGlobalQueue();
-  }, [fetchGlobalQueue]);
+  // Angka kartu dari agregasi SQL (365 hari, semua sesi atau sesi terpilih),
+  // bukan dari baris yang kebetulan tampil di halaman tabel.
+  const fetchStats = useCallback(async () => {
+    try {
+      const r = await apiGetMessageStats({
+        since: new Date(Date.now() - 365 * 86_400_000).toISOString(),
+        groupBy: 'day',
+        scope: 'all',
+        sessionId: selectedSessionId !== 'all' ? selectedSessionId : undefined,
+      });
+      if (r && typeof r.total === 'number') setStats({ total: r.total, byStatus: r.byStatus ?? {} });
+    } catch {
+      // Kartu tetap menampilkan angka terakhir; tabel tidak ikut gagal.
+    }
+  }, [selectedSessionId]);
 
-  // Auto-refresh interval 5s
+  useEffect(() => { fetchGlobalQueue(); }, [fetchGlobalQueue]);
+  useEffect(() => { fetchStats(); }, [fetchStats]);
+
+  // Sinkron otomatis: lebih sering saat ada pesan yang jedanya sedang berjalan.
+  const berjalan = adaYangBerjalan(messages);
   useEffect(() => {
     if (!autoRefresh) return;
-    const timer = setInterval(() => {
-      fetchGlobalQueue();
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [autoRefresh, fetchGlobalQueue]);
+    const t = setInterval(fetchGlobalQueue, berjalan ? 2000 : 5000);
+    return () => clearInterval(t);
+  }, [autoRefresh, berjalan, fetchGlobalQueue]);
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const t = setInterval(fetchStats, 15000);
+    return () => clearInterval(t);
+  }, [autoRefresh, fetchStats]);
 
-  // Handler Kontrol Batch
   const handleExecuteBatchAction = async () => {
     if (!confirmModal) return;
     const { batchId, action } = confirmModal;
@@ -114,128 +140,129 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
     try {
       if (action === 'pause') {
         await apiPauseBatch(batchId, 'Dijeda dari Admin Command Center');
-        showToast(`Batch ${batchId} berhasil dijeda`, 'success');
+        showToast(`Batch ${batchId} dijeda.`, 'success');
       } else if (action === 'resume') {
         await apiResumeBatch(batchId);
-        showToast(`Batch ${batchId} dilanjutkan`, 'success');
-      } else if (action === 'clear') {
+        showToast(`Batch ${batchId} dilanjutkan.`, 'success');
+      } else {
         await apiClearBatch(batchId, 'Dibatalkan oleh Administrator');
-        showToast(`Sisa antrean batch ${batchId} dibatalkan`, 'success');
+        showToast(`Sisa antrean batch ${batchId} dibatalkan.`, 'success');
       }
       setConfirmModal(null);
-      await fetchGlobalQueue();
+      await Promise.all([fetchGlobalQueue(), fetchStats()]);
     } catch (err: any) {
-      showToast(err?.message || `Gagal mengeksekusi aksi ${action} pada batch`, 'error');
+      showToast(err?.message || `Gagal menjalankan aksi ${action} pada batch`, 'error');
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Metrik Turunan dari Data
-  const pendingCount = messages.filter((m) => m.status === 'pending' || m.status === 'pacing' || m.status === 'sending').length;
-  const deliveredCount = messages.filter((m) => m.status === 'delivered' || m.status === 'read' || m.status === 'sent').length;
-  const failedCount = messages.filter((m) => m.status === 'failed' || m.status === 'cancelled').length;
-
   const totalPages = Math.ceil(totalCount / limit) || 1;
+  const adaFilter = selectedSessionId !== 'all' || selectedStatus !== 'all' || Boolean(batchFilter) || Boolean(phoneSearch);
+  const by = stats?.byStatus;
+  const namaSesiFilter = selectedSessionId === 'all' ? 'semua sesi' : (sessions.find((s) => s.id === selectedSessionId)?.name ?? selectedSessionId);
+  const sesiLookup = useCallback((id: string) => {
+    const s = sessions.find((x) => x.id === id);
+    return s ? { name: s.name, phone: s.phone } : undefined;
+  }, [sessions]);
 
-  // Badge status memakai sumber bersama; sebelumnya `default` melabeli
-  // setiap status tak dikenal sebagai "Gagal".
-  // Jam status terkini ditulis di bawah badge agar bisa dibandingkan antar baris
-  // tanpa membuka tooltip; rincian tiap tahap tetap ada di tooltip badge.
-  const getStatusBadge = (status: string, statusTimes?: Record<string, number>) => (
-    <div className="inline-flex flex-col items-start gap-0.5">
-      <MessageStatusBadge status={status} iconSize={11} compact statusTimes={statusTimes} />
-      <JamStatus status={status} statusTimes={statusTimes} />
-    </div>
-  );
+  const kartu = [
+    { label: 'Total pesan', nilai: stats?.total, Icon: Layers, warna: 'text-ink-soft', garis: 'border-line' },
+    { label: 'Dalam antrean', nilai: sum(by, ['queued', 'pending', 'pacing', 'sending']), Icon: Clock, warna: 'text-honey-deep', garis: 'border-honey-line/50' },
+    { label: 'Terkirim', nilai: sum(by, ['sent', 'delivered', 'read']), Icon: CheckCheck, warna: 'text-pine', garis: 'border-pine-line/50' },
+    { label: 'Gagal & batal', nilai: sum(by, ['failed', 'invalid_number', 'not_registered', 'cancelled']), Icon: ShieldAlert, warna: 'text-clay', garis: 'border-clay-line/50' },
+  ];
+
+  const inputCls = 'w-full h-9 px-2.5 text-xs rounded-lg bg-surface border border-line text-ink focus:outline-none focus:border-pine';
+  const tombolBatch = 'inline-flex items-center justify-center w-7 h-7 rounded-md border transition cursor-pointer';
+
+  const aksiBatch = (m: BarisAntrean) => {
+    if (!m.batchId) return <span className="text-[10px] text-ink-faint">-</span>;
+    const id = m.batchId;
+    return (
+      <div className="inline-flex items-center gap-1 justify-end">
+        <button type="button" onClick={() => setConfirmModal({ batchId: id, action: 'pause' })}
+          className={`${tombolBatch} border-line text-ink-muted hover:text-honey-deep hover:border-honey-line hover:bg-honey-wash/50`}
+          title={`Jeda batch ${id}`} aria-label={`Jeda batch ${id}`}>
+          <Pause size={13} />
+        </button>
+        <button type="button" onClick={() => setConfirmModal({ batchId: id, action: 'resume' })}
+          className={`${tombolBatch} border-line text-ink-muted hover:text-pine hover:border-pine-line hover:bg-pine-wash/50`}
+          title={`Lanjutkan batch ${id}`} aria-label={`Lanjutkan batch ${id}`}>
+          <Play size={13} />
+        </button>
+        <button type="button" onClick={() => setConfirmModal({ batchId: id, action: 'clear' })}
+          className={`${tombolBatch} border-line text-ink-muted hover:text-clay hover:border-clay-line hover:bg-clay-wash/50`}
+          title={`Batalkan sisa batch ${id}`} aria-label={`Batalkan sisa batch ${id}`}>
+          <Trash2 size={13} />
+        </button>
+      </div>
+    );
+  };
 
   return (
-    <div className="space-y-5">
-      {/* Header & Status Bar */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-        <div>
-          <h2 className="text-lg font-bold text-ink flex items-center gap-2">
-            <Layers className="text-pine" size={18} />
-            Admin Command Center: Global Queue & Batch Control
+    <div className="space-y-5 sm:space-y-6">
+      {/* Judul */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-lg sm:text-xl font-bold text-ink flex items-center gap-2">
+            <Layers className="text-pine shrink-0" size={20} />
+            Command Center
           </h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            Pengawasan terpusat antrean pesan dari semua sesi, user, dan batch pengiriman blast secara realtime.
+          <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">
+            Antrean pesan dari semua sesi dan kendali batch (jeda, lanjutkan, batalkan).
           </p>
         </div>
-
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-2 sm:flex gap-2">
           <button
             type="button"
             onClick={() => setAutoRefresh(!autoRefresh)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
-              autoRefresh
-                ? 'bg-pine-wash text-pine border-pine-line/60'
-                : 'bg-surface border-line text-ink-muted hover:text-ink'
+            aria-pressed={autoRefresh}
+            className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap transition cursor-pointer ${
+              autoRefresh ? 'bg-pine-wash text-pine border-pine-line/60' : 'bg-surface border-line text-ink-muted hover:text-ink'
             }`}
           >
-            <RefreshCw size={12} className={autoRefresh && loading ? 'animate-spin' : ''} />
-            <span>{autoRefresh ? 'Live Sync (5s)' : 'Sinkron Jeda'}</span>
+            <span className={`w-2 h-2 rounded-full ${autoRefresh ? 'bg-pine animate-pulse' : 'bg-line-strong'}`} aria-hidden />
+            {autoRefresh ? 'Otomatis aktif' : 'Otomatis mati'}
           </button>
-
           <button
             type="button"
-            onClick={() => fetchGlobalQueue()}
+            onClick={() => { fetchGlobalQueue(); fetchStats(); }}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-surface border border-line text-ink hover:border-line-strong transition disabled:opacity-50"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border border-line-strong text-ink-soft hover:bg-surface-alt whitespace-nowrap transition disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
-            <span>Refresh</span>
+            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+            Muat ulang
           </button>
         </div>
       </div>
 
-      {/* Global Stat Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-surface border border-line rounded-xl p-3.5 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-ink-muted">Total Pesan Terdaftar</span>
-            <Layers size={14} className="text-pine" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-ink">{totalCount.toLocaleString('id-ID')}</div>
-          <div className="text-[10px] text-ink-faint">Seluruh sesi dalam database</div>
+      {/* Ringkasan */}
+      <div className="space-y-1.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          {kartu.map(({ label, nilai, Icon, warna, garis }) => (
+            <div key={label} className={`bg-surface border ${garis} rounded-md p-3.5 sm:p-4 min-w-0`}>
+              <span className={`text-[11px] font-semibold uppercase tracking-wide flex items-center gap-1.5 ${warna}`}>
+                <Icon size={13} className="shrink-0" />
+                <span className="truncate">{label}</span>
+              </span>
+              <div className="text-2xl sm:text-3xl font-extrabold font-mono text-ink mt-1.5">
+                {nilai === undefined ? '-' : nilai.toLocaleString('id-ID')}
+              </div>
+            </div>
+          ))}
         </div>
-
-        <div className="bg-surface border border-amber-500/20 rounded-xl p-3.5 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Aktif di Antrean</span>
-            <Clock size={14} className="text-amber-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-ink">{pendingCount}</div>
-          <div className="text-[10px] text-ink-faint">Halaman ini (pending & pacing)</div>
-        </div>
-
-        <div className="bg-surface border border-emerald-500/20 rounded-xl p-3.5 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">Terkirim / Sampai</span>
-            <CheckCircle2 size={14} className="text-emerald-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-ink">{deliveredCount}</div>
-          <div className="text-[10px] text-ink-faint">Halaman ini (sent / delivered / read)</div>
-        </div>
-
-        <div className="bg-surface border border-rose-500/20 rounded-xl p-3.5 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">Gagal / Dibatalkan</span>
-            <AlertCircle size={14} className="text-rose-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-ink">{failedCount}</div>
-          <div className="text-[10px] text-ink-faint">Halaman ini (failed / cancelled)</div>
-        </div>
+        <p className="text-[11px] text-ink-faint">Dihitung dari pesan 365 hari terakhir, {namaSesiFilter}.</p>
       </div>
 
-      {/* Filter Toolbar */}
-      <div className="bg-surface border border-line rounded-xl p-3.5 space-y-3">
-        <div className="flex items-center justify-between text-xs font-semibold text-ink border-b border-line pb-2.5">
-          <div className="flex items-center gap-1.5">
+      {/* Filter */}
+      <section className="bg-surface border border-line rounded-md p-3.5 sm:p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold text-ink flex items-center gap-1.5">
             <Filter size={13} className="text-pine" />
-            <span>Filter & Pencarian Antrean Global</span>
-          </div>
-          {(selectedSessionId !== 'all' || selectedStatus !== 'all' || batchFilter || phoneSearch) && (
+            Filter
+          </h3>
+          {adaFilter && (
             <button
               type="button"
               onClick={() => {
@@ -245,353 +272,161 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
                 setPhoneSearch('');
                 setPage(1);
               }}
-              className="text-[11px] text-pine hover:underline font-medium"
+              className="text-[11px] text-pine hover:underline font-medium cursor-pointer"
             >
-              Reset Semua Filter
+              Reset filter
             </button>
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-          <div>
-            <label className="block text-[10px] font-semibold text-ink-muted uppercase mb-1">
-              Sesi WhatsApp
-            </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          <label className="block min-w-0">
+            <span className="block text-[11px] font-semibold text-ink-muted mb-1">Sesi</span>
             <select
               value={selectedSessionId}
-              onChange={(e) => {
-                setSelectedSessionId(e.target.value);
-                setPage(1);
-              }}
-              className="w-full h-8 px-2 text-xs rounded-lg bg-surface-alt border border-line text-ink focus:outline-none focus:border-pine cursor-pointer"
+              onChange={(e) => { setSelectedSessionId(e.target.value); setPage(1); }}
+              className={`${inputCls} cursor-pointer`}
             >
-              <option value="all">Semua Sesi Pengirim ({sessions.length})</option>
+              <option value="all">Semua sesi ({sessions.length})</option>
               {sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} (+{s.phone}) - {s.status}
-                </option>
+                <option key={s.id} value={s.id}>{s.name}{s.phone ? ` (+${s.phone})` : ''}</option>
               ))}
             </select>
-          </div>
+          </label>
 
-          <div>
-            <label className="block text-[10px] font-semibold text-ink-muted uppercase mb-1">
-              Status Pengiriman
-            </label>
+          <label className="block min-w-0">
+            <span className="block text-[11px] font-semibold text-ink-muted mb-1">Status</span>
             <select
               value={selectedStatus}
-              onChange={(e) => {
-                setSelectedStatus(e.target.value);
-                setPage(1);
-              }}
-              className="w-full h-8 px-2 text-xs rounded-lg bg-surface-alt border border-line text-ink focus:outline-none focus:border-pine cursor-pointer"
+              onChange={(e) => { setSelectedStatus(e.target.value); setPage(1); }}
+              className={`${inputCls} cursor-pointer`}
             >
-              <option value="all">Semua Status</option>
-              <option value="active">Antrean Aktif (Pending, Pacing, Sending)</option>
-              <option value="pacing">Sedang Jeda Pacing</option>
-              <option value="sent">Terkirim (Sent)</option>
-              <option value="delivered">Diterima (Delivered)</option>
-              <option value="read">Dibaca (Read)</option>
-              <option value="cancelled">Dibatalkan (Cancelled)</option>
-              <option value="failed">Gagal (Failed)</option>
+              {FILTER_STATUS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
             </select>
-          </div>
+          </label>
 
-          <div>
-            <label className="block text-[10px] font-semibold text-ink-muted uppercase mb-1">
-              Batch ID Blast
-            </label>
+          <label className="block min-w-0">
+            <span className="block text-[11px] font-semibold text-ink-muted mb-1">Batch ID</span>
             <input
               type="text"
-              placeholder="Ketik batch ID (cmp_xxx)..."
+              placeholder="mis. cmp_xxx"
               value={batchFilter}
-              onChange={(e) => {
-                setBatchFilter(e.target.value);
-                setPage(1);
-              }}
-              className="w-full h-8 px-2.5 text-xs rounded-lg bg-surface-alt border border-line text-ink focus:outline-none focus:border-pine"
+              onChange={(e) => { setBatchFilter(e.target.value); setPage(1); }}
+              className={`${inputCls} font-mono`}
             />
-          </div>
+          </label>
 
-          <div>
-            <label className="block text-[10px] font-semibold text-ink-muted uppercase mb-1">
-              Cari Nomor / Teks
-            </label>
-            <div className="relative">
+          <label className="block min-w-0">
+            <span className="block text-[11px] font-semibold text-ink-muted mb-1">Cari di halaman ini</span>
+            <span className="relative block">
               <input
                 type="text"
-                placeholder="Nomor penerima atau kata..."
+                placeholder="Nomor, teks, atau batch"
                 value={phoneSearch}
-                onChange={(e) => {
-                  setPhoneSearch(e.target.value);
-                  setPage(1);
-                }}
-                className="w-full h-8 pl-7 pr-2.5 text-xs rounded-lg bg-surface-alt border border-line text-ink focus:outline-none focus:border-pine"
+                onChange={(e) => { setPhoneSearch(e.target.value); setPage(1); }}
+                className={`${inputCls} pl-8`}
               />
-              <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Global Queue Table */}
-      <div className="bg-surface border border-line rounded-xl overflow-hidden shadow-xs">
-        <div className="p-3.5 border-b border-line flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2">
-            <h3 className="text-xs font-bold text-ink uppercase tracking-wider">
-              Daftar Antrean Pesan Gateway
-            </h3>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-surface-alt border border-line text-ink-muted">
-              {totalCount.toLocaleString('id-ID')} total pesan
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
             </span>
-          </div>
+          </label>
+        </div>
+      </section>
 
-          {/* Page Size Selector */}
-          <div className="flex items-center gap-2 text-xs text-ink-muted self-end sm:self-auto">
-            <span>Tampilkan:</span>
+      {/* Tabel antrean */}
+      <section className="bg-surface border border-line rounded-md overflow-hidden">
+        <div className="p-3.5 sm:p-4 border-b border-line flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+              <Layers size={14} className="text-pine shrink-0" />
+              Antrean semua sesi
+              <span className="text-[10px] font-mono font-normal px-2 py-0.5 rounded-full bg-surface-sunken border border-line text-ink-muted">
+                {totalCount.toLocaleString('id-ID')} pesan
+              </span>
+            </h3>
+            <p className="text-[11px] text-ink-muted mt-0.5">Klik chip batch untuk menampilkan batch itu saja.</p>
+          </div>
+          <label className="flex items-center gap-1.5 text-[11px] text-ink-muted self-end sm:self-auto">
+            <span className="whitespace-nowrap">Per halaman</span>
             <select
               value={limit}
-              onChange={(e) => {
-                setLimit(Number(e.target.value));
-                setPage(1);
-              }}
-              className="h-7 px-2 text-xs rounded-md bg-surface-alt border border-line text-ink font-medium focus:outline-none focus:border-pine cursor-pointer"
+              onChange={(e) => { setLimit(Number(e.target.value)); setPage(1); }}
+              className="h-8 px-2 text-xs rounded-md bg-surface-alt border border-line text-ink font-medium focus:outline-none focus:border-pine cursor-pointer"
             >
-              <option value={10}>10 baris</option>
-              <option value={25}>25 baris</option>
-              <option value={50}>50 baris</option>
-              <option value={100}>100 baris</option>
+              {[10, 25, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
             </select>
-          </div>
+          </label>
         </div>
 
-        {messages.length === 0 ? (
-          <div className="p-12 text-center text-xs text-ink-faint space-y-1">
-            <Layers size={24} className="mx-auto text-ink-faint/50 mb-2" />
-            <p className="font-semibold text-ink">Tidak ada pesan yang sesuai filter</p>
-            <p className="text-[11px]">Coba sesuaikan filter status, sesi, atau kata pencarian di atas.</p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs min-w-[800px]">
-              <thead className="bg-surface-sunken text-ink-muted uppercase tracking-wider text-[10px] font-semibold border-b border-line">
-                <tr>
-                  <th className="px-3.5 py-2.5">Masuk Antrean</th>
-                  <th className="px-3.5 py-2.5">Sesi Pengirim</th>
-                  <th className="px-3.5 py-2.5">Penerima</th>
-                  <th className="px-3.5 py-2.5">Batch Blast</th>
-                  <th className="px-3.5 py-2.5">Pesan</th>
-                  <th className="px-3.5 py-2.5">Delay Pacing</th>
-                  <th className="px-3.5 py-2.5">Status</th>
-                  <th className="px-3.5 py-2.5 text-right">Kontrol Batch</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line/70">
-                {messages.map((m) => {
-                  const hasBatch = Boolean(m.batchId);
-                  const sessObj = sessions.find((s) => s.id === m.sessionId);
-                  const d = m.timestamp ? new Date(m.timestamp) : null;
-                  const dateStr = d
-                    ? d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })
-                    : '-';
-                  const clockStr = d
-                    ? d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-                    : '';
+        <QueueTable
+          rows={messages}
+          serverOffsetMs={serverOffsetMs}
+          sesi={sesiLookup}
+          onBatchClick={(id) => { setBatchFilter(id); setPage(1); }}
+          aksi={aksiBatch}
+          aksiLabel="Kendali batch"
+          kosong={
+            <div className="space-y-1">
+              <p className="font-semibold text-ink">{loading ? 'Memuat antrean...' : 'Tidak ada pesan yang sesuai filter'}</p>
+              {!loading && <p className="text-[11px]">Ubah filter sesi, status, atau batch di atas.</p>}
+            </div>
+          }
+        />
 
-                  return (
-                    <tr key={m.id || `${m.to}_${m.timestamp}`} className="hover:bg-surface-alt/40 transition-colors">
-                      <td className="px-3.5 py-2.5 text-ink-muted font-mono text-[11px] whitespace-nowrap">
-                        <div className="flex flex-col leading-tight">
-                          <span>{dateStr}</span>
-                          <span className="text-[10px] text-ink-faint">{clockStr}</span>
-                        </div>
-                      </td>
-                      <td className="px-3.5 py-2.5">
-                        <div className="font-semibold text-ink text-[11px]">
-                          {sessObj?.name || m.sessionId || 'Auto-Pool'}
-                        </div>
-                        <div className="text-[10px] text-ink-faint font-mono">
-                          {sessObj?.phone ? `+${sessObj.phone}` : m.sessionId}
-                        </div>
-                      </td>
-                      <td className="px-3.5 py-2.5 font-mono text-ink whitespace-nowrap">
-                        +{m.to}
-                      </td>
-                      <td className="px-3.5 py-2.5">
-                        {hasBatch ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchFilter(m.batchId);
-                              setPage(1);
-                            }}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-alt border border-line text-[10px] font-mono text-pine hover:border-pine cursor-pointer transition"
-                            title="Filter hanya batch ini"
-                          >
-                            <Users size={10} />
-                            <span className="truncate max-w-[110px]">{m.batchId}</span>
-                          </button>
-                        ) : (
-                          <span className="text-[10px] text-ink-faint font-mono">-</span>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-ink-muted max-w-[200px] truncate text-[11px]">
-                        {m.text || m.caption || m.name || '-'}
-                      </td>
-                      <td className="px-3.5 py-2.5 font-mono text-[11px] text-ink-faint whitespace-nowrap">
-                        {m.jitterDelayMs ? `${(m.jitterDelayMs / 1000).toFixed(1)}s` : '-'}
-                      </td>
-                      <td className="px-3.5 py-2.5 whitespace-nowrap">
-                        {getStatusBadge(m.status, m.statusTimes)}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                        {hasBatch ? (
-                          <div className="inline-flex items-center gap-1 justify-end">
-                            <button
-                              type="button"
-                              onClick={() => setConfirmModal({ batchId: m.batchId, action: 'pause' })}
-                              className="p-1 rounded text-ink-muted hover:text-amber-600 hover:bg-amber-500/10 transition"
-                              title={`Jeda antrean batch ${m.batchId}`}
-                            >
-                              <Pause size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmModal({ batchId: m.batchId, action: 'resume' })}
-                              className="p-1 rounded text-ink-muted hover:text-emerald-600 hover:bg-emerald-500/10 transition"
-                              title={`Lanjutkan antrean batch ${m.batchId}`}
-                            >
-                              <Play size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmModal({ batchId: m.batchId, action: 'clear' })}
-                              className="p-1 rounded text-ink-muted hover:text-rose-600 hover:bg-rose-500/10 transition"
-                              title={`Batalkan sisa antrean batch ${m.batchId}`}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-[10px] text-ink-faint">-</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* Footer Pagination */}
-        <div className="p-3 border-t border-line flex flex-col sm:flex-row items-center justify-between gap-3 text-xs bg-surface-sunken/40">
-          <div className="text-ink-muted text-[11px]">
+        {/* Paginasi */}
+        <div className="p-3 sm:p-3.5 border-t border-line flex flex-col sm:flex-row items-center justify-between gap-3 text-xs bg-surface-sunken/40">
+          <div className="text-ink-muted text-[11px] text-center sm:text-left">
             Menampilkan{' '}
-            <strong className="text-ink font-mono">
-              {totalCount === 0 ? 0 : (page - 1) * limit + 1}
-            </strong>{' '}
-            -{' '}
-            <strong className="text-ink font-mono">
-              {Math.min(page * limit, totalCount)}
-            </strong>{' '}
+            <strong className="text-ink font-mono">{totalCount === 0 ? 0 : (page - 1) * limit + 1}</strong>
+            –
+            <strong className="text-ink font-mono">{Math.min(page * limit, totalCount)}</strong>{' '}
             dari <strong className="text-ink font-mono">{totalCount.toLocaleString('id-ID')}</strong> pesan
           </div>
-
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
             <button
               type="button"
               disabled={page <= 1 || loading}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-surface border border-line text-ink-muted hover:text-ink disabled:opacity-40 disabled:pointer-events-none transition text-xs font-medium cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-surface border border-line text-ink-muted hover:text-ink disabled:opacity-40 disabled:pointer-events-none transition text-xs font-medium cursor-pointer"
             >
               <ChevronLeft size={13} />
               <span>Sebelumnya</span>
             </button>
-
-            <span className="px-2.5 py-1 text-xs font-mono font-semibold text-ink">
+            <span className="px-3 py-1 text-xs font-mono font-semibold text-ink bg-surface-alt/60 rounded-md border border-line/60">
               {page} / {totalPages}
             </span>
-
             <button
               type="button"
               disabled={page >= totalPages || loading}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-surface border border-line text-ink-muted hover:text-ink disabled:opacity-40 disabled:pointer-events-none transition text-xs font-medium cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-surface border border-line text-ink-muted hover:text-ink disabled:opacity-40 disabled:pointer-events-none transition text-xs font-medium cursor-pointer"
             >
-              <span>Selanjutnya</span>
+              <span>Berikutnya</span>
               <ChevronRight size={13} />
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Modal Konfirmasi Tindakan Batch */}
-      {confirmModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-surface border border-line rounded-xl p-5 w-full max-w-sm space-y-4 shadow-xl">
-            <div className="flex items-start gap-3">
-              <div className={`p-2 rounded-lg shrink-0 ${
-                confirmModal.action === 'clear'
-                  ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                  : confirmModal.action === 'pause'
-                  ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                  : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-              }`}>
-                {confirmModal.action === 'clear' ? <Trash2 size={18} /> : confirmModal.action === 'pause' ? <Pause size={18} /> : <Play size={18} />}
-              </div>
-              <div className="space-y-1">
-                <h4 className="text-sm font-bold text-ink">
-                  {confirmModal.action === 'clear'
-                    ? 'Batalkan Sisa Batch?'
-                    : confirmModal.action === 'pause'
-                    ? 'Jeda Pengiriman Batch?'
-                    : 'Lanjutkan Pengiriman Batch?'}
-                </h4>
-                <p className="text-xs text-ink-muted leading-relaxed">
-                  {confirmModal.action === 'clear'
-                    ? `Sisa antrean pesan untuk batch "${confirmModal.batchId}" akan langsung dihentikan dan ditandai cancelled.`
-                    : confirmModal.action === 'pause'
-                    ? `Antrean pengiriman untuk batch "${confirmModal.batchId}" akan ditangguhkan sementara waktu.`
-                    : `Antrean pengiriman untuk batch "${confirmModal.batchId}" akan dilanjutkan kembali.`}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-line">
-              <button
-                type="button"
-                disabled={actionLoading}
-                onClick={() => setConfirmModal(null)}
-                className="px-3 py-1.5 rounded-lg border border-line text-xs font-medium text-ink-muted hover:text-ink transition cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={actionLoading}
-                onClick={handleExecuteBatchAction}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer ${
-                  confirmModal.action === 'clear'
-                    ? 'bg-rose-600 hover:bg-rose-700'
-                    : confirmModal.action === 'pause'
-                    ? 'bg-amber-600 hover:bg-amber-700'
-                    : 'bg-emerald-600 hover:bg-emerald-700'
-                }`}
-              >
-                {actionLoading && <Loader2 size={12} className="animate-spin" />}
-                <span>
-                  {confirmModal.action === 'clear'
-                    ? 'Ya, Batalkan Batch'
-                    : confirmModal.action === 'pause'
-                    ? 'Ya, Jeda Batch'
-                    : 'Ya, Lanjutkan'}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirmModal !== null}
+        variant={confirmModal?.action === 'clear' ? 'danger' : 'warning'}
+        title={
+          confirmModal?.action === 'clear' ? 'Batalkan sisa batch?'
+            : confirmModal?.action === 'pause' ? 'Jeda batch?'
+              : 'Lanjutkan batch?'
+        }
+        message={
+          confirmModal?.action === 'clear'
+            ? <>Semua pesan batch <strong className="font-mono">{confirmModal?.batchId}</strong> yang belum terkirim dibatalkan. Pesan yang sudah terkirim tidak terpengaruh.</>
+            : confirmModal?.action === 'pause'
+              ? <>Pengiriman batch <strong className="font-mono">{confirmModal?.batchId}</strong> ditahan. Pesan lain di sesi yang sama tetap jalan.</>
+              : <>Pengiriman batch <strong className="font-mono">{confirmModal?.batchId}</strong> dilanjutkan. Aturan anti-ban tetap berlaku.</>
+        }
+        confirmLabel={confirmModal?.action === 'clear' ? 'Ya, batalkan' : confirmModal?.action === 'pause' ? 'Ya, jeda' : 'Ya, lanjutkan'}
+        busy={actionLoading}
+        onConfirm={handleExecuteBatchAction}
+        onCancel={() => setConfirmModal(null)}
+      />
     </div>
   );
 };

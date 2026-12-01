@@ -638,8 +638,11 @@ a {
   }
 }
 
+/* `backwards`, bukan `forwards`: transform yang menempel setelah animasi
+   selesai membuat <main> jadi containing block untuk elemen `fixed`, sehingga
+   modal di dalam halaman ikut tergulung bersama konten, bukan menutupi layar. */
 .wa-page-transition {
-  animation: waFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: waFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* Mobile bottom sheet slide up */

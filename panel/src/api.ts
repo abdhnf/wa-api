@@ -341,15 +341,23 @@ export async function apiResumeQueue(sessionId: string) {
 /// mengembalikan total, jadi pagination dilakukan server-side.
 export async function apiGetSessionMessages(
   sessionId: string,
-  params?: { limit?: number; offset?: number; status?: string; batchId?: string },
+  params?: { limit?: number; offset?: number; status?: string; batchId?: string; fields?: 'lite' },
 ) {
   const qs = new URLSearchParams();
+  if (params?.fields) qs.set('fields', params.fields);
   if (params?.limit != null) qs.set('limit', String(params.limit));
   if (params?.offset != null) qs.set('offset', String(params.offset));
   if (params?.status) qs.set('status', params.status);
   if (params?.batchId) qs.set('batchId', params.batchId);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return request(`/messages/${sessionId}${suffix}`);
+}
+
+/** Statistik pesan per status dalam rentang waktu (scope=all khusus admin). */
+export async function apiGetMessageStats(params: { since?: string; until?: string; groupBy?: 'hour' | 'day'; sessionId?: string; scope?: 'all' }) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) qs.set(k, String(v));
+  return request(`/messages/stats?${qs.toString()}`);
 }
 
 export async function apiGetMessageStatus(messageId: string) {
@@ -432,6 +440,38 @@ export async function apiResetReplyRatioCooldown(sessionId: string, jid?: string
   return request(`/sessions/${sessionId}/antiban/reset-cooldown`, {
     method: 'POST',
     body: JSON.stringify({ jid }),
+  });
+}
+
+export interface SetelanJamKirimInput {
+  bypass?: boolean;
+  /** null = ikuti jendela preset. */
+  jendela?: { mulai: number; selesai: number } | null;
+  pesanSatuanIkut?: boolean;
+  batasPesanSatuanPerJam?: number;
+}
+
+/** Setelan anti-ban ringkas (preset, jam kirim, batas, kontak baru, izin). */
+export async function apiGetAntiBanSettings(sessionId: string) {
+  return request(`/sessions/${sessionId}/antiban/settings`);
+}
+
+/** Ubah sebagian setelan anti-ban. `config` & preset custom khusus admin. */
+export async function apiPatchAntiBanSettings(
+  sessionId: string,
+  body: { preset?: string; config?: Record<string, unknown>; jamKirim?: SetelanJamKirimInput },
+) {
+  return request(`/sessions/${sessionId}/antiban/settings`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+/** Nyalakan/matikan bypass jam kirim blast untuk satu sesi. */
+export async function apiSetJamKirimBypass(sessionId: string, enabled: boolean) {
+  return request(`/sessions/${sessionId}/antiban/jam-kirim-bypass`, {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
   });
 }
 

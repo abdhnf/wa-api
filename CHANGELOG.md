@@ -5,6 +5,65 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — tata ulang Live Monitor, jam kirim per sesi, setelan anti-ban untuk dashboard
+
+### Added
+
+- `GET /sessions/:id/antiban/settings`: setelan anti-ban ringkas untuk wa-broadcast-dashboard
+  (preset + angka tiap preset, jam kirim, batas kirim + pemakaian, kuota kontak baru, rasio balasan,
+  warm-up, `izin`).
+- `PATCH /sessions/:id/antiban/settings` `{ preset?, config?, jamKirim? }`: preset standar dan
+  `jamKirim` boleh untuk pemilik sesi; preset `custom`/`config` khusus admin.
+- Setelan jam kirim per sesi (kolom `sessions.jam_kirim_setelan`, JSON, tidak ikut hilang saat
+  preset diganti): `bypass`, `jendela` khusus sesi (null = ikut preset), `pesanSatuanIkut`,
+  `batasPesanSatuanPerJam`.
+- `PUT /sessions/:id/antiban/jam-kirim-bypass` `{ "enabled": boolean }`: pintasan untuk `bypass`.
+- `jamKirim` di `GET /sessions/:id/antiban` kini memuat `jendelaPreset`, `sumberJendela`, `buka`,
+  `bypass`, `pesanSatuanIkut`, `batasPesanSatuanPerJam`, `pesanSatuanLuarJam1Jam`.
+- `pauseBatchOnly` di `GET /sessions/:id/queue/status`.
+- `pacingSince` (awal jeda yang sedang berjalan) di daftar pesan, termasuk `fields=lite`, dan
+  `serverNow` di respons `GET /messages/:sessionId` untuk hitung mundur jeda di klien.
+- Panel: komponen tabel antrean bersama (`QueueTable`) untuk Live Monitor dan Command Center,
+  dengan hitung mundur jeda per detik, ikon jam berputar, dan bilah progres saat pacing;
+  "mengetik…"/"mengirim…" saat jeda selesai. Polling dipercepat (1,5–2 dtk) selama ada pesan berjalan.
+  Setiap sel satu baris: status + jamnya berdampingan (badge selebar teksnya),
+  waktu masuk antrean satu baris (tanggal lengkap di tooltip), tombol aksi berupa ikon dengan
+  tooltip/aria-label di kedua halaman. Muat tanpa geser di lebar 1280 px dengan sidebar.
+- Panel: pilihan sesi Live Monitor disimpan di localStorage (`wa_monitor_session`).
+- Panel: sakelar "Abaikan jam kirim" (dengan konfirmasi) dan modal "Atur" jam kirim.
+
+### Changed
+
+- **Pesan satuan (tanpa `batchId`) tidak lagi ditahan jam kirim** secara bawaan, maks. 20 per jam
+  per sesi di luar jam kirim (bisa diubah, atau dibuat ikut ditahan lewat `pesanSatuanIkut`).
+  Guard lain (batas kirim, kuota kontak baru, warm-up, rasio balasan, risiko) tetap berlaku.
+- Jeda karena jam kirim kini hanya menahan pesan ber-`batchId` (`pauseBatchOnly`). Sebelumnya
+  seluruh antrean normal ikut berhenti, sehingga pesan satuan di belakang blast tertahan sampai pagi.
+- Start satuan dari Live Monitor melewati jam kirim (keputusan sadar operator).
+- Keputusan lolos jam kirim (bypass, Start satuan, pesan satuan) tercatat di log keputusan
+  (`jamKirim`, `allow`).
+- Command Center ditata ulang: kartu ringkasan dari agregasi SQL 365 hari (bukan dari baris
+  halaman), filter rapi, tabel antrean yang sama dengan Live Monitor (tetap tabel, geser
+  kanan-kiri di layar sempit), konfirmasi aksi batch memakai dialog standar panel. Filter
+  "Antrean aktif" kini ikut menghitung status `queued`.
+- Panel Live Monitor ditata ulang: pemilih sesi di atas, kartu ringkasan 2 kolom di ponsel,
+  preset dengan penjelasan tertulis (bukan hanya tooltip), kartu aturan anti-ban tanpa label
+  "Layer N". Tabel antrean tetap tabel di semua ukuran layar dan bisa digeser ke kanan-kiri
+  di layar sempit (lebar minimum dijaga supaya kolom tidak terlipat).
+- Istilah panel dibuat lebih jelas: "Anggaran kontak baru" → "Kuota kontak baru" (dengan definisi
+  kontak baru), "Rate Limiter" → "Batas kirim", "Timelock Guard" → "Pembatasan dari WhatsApp (463)",
+  "Circadian Rhythm" → "Ritme jam malam", dan seterusnya. Alasan jeda dari backend ikut memakai
+  "Kuota kontak baru ... habis".
+
+### Fixed
+
+- Modal di halaman panel (dialog konfirmasi, modal pengaturan) tidak menutupi layar karena animasi
+  transisi halaman meninggalkan `transform` di `<main>`; di halaman panjang modal bisa berada di luar
+  layar.
+- Modal uji kirim massal menampilkan teks mentah `'''+OPTIN_LABEL+'''` pada label opt-in.
+- Kartu reply ratio menyebut "setelah 999999 pesan" pada preset Broadcast yang menonaktifkannya.
+
+---
 ## [Unreleased] — sinkron kontrol kampanye dengan wa-broadcast-dashboard
 
 Dashboard mengendalikan kampanye lewat jeda per batch. Audit dashboard menemukan jeda/clear
