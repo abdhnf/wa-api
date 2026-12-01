@@ -83,3 +83,32 @@ export function idSesiMilik(user: UserRecord | null | undefined): Set<string> | 
   const rows = db.prepare('SELECT id FROM sessions WHERE user_id = ?').all(user?.id ?? '') as { id: string }[];
   return new Set(rows.map((r) => r.id));
 }
+
+/**
+ * Periksa apakah `user` boleh menyentuh batch/kampanye `batchId`.
+ *
+ * Pemilik batch dibaca dari baris pesan pertamanya. Batch tanpa baris pesan
+ * (mis. sudah dibersihkan, atau belum pernah dipakai) diperlakukan sebagai boleh
+ * diakses supaya operasi bersih-bersih tetap idempoten; tidak ada pesan yang
+ * bisa dibaca atau dibatalkan di sana. Karena itu rute kirim juga menolak
+ * `batchId` milik pengguna lain: tanpa penolakan itu, siapa pun bisa
+ * menyisipkan pesan ke kampanye orang lain dan ikut terkena pause/clear-nya.
+ */
+export function milikBatch(user: UserRecord | null | undefined, batchId: string): boolean {
+  if (user && user.role === 'admin') return true;
+  const row = db.prepare('SELECT user_id FROM messages WHERE batch_id = ? LIMIT 1').get(batchId) as
+    | { user_id?: string | null }
+    | undefined;
+  if (!row) return true;
+  if (!row.user_id) return true;
+  return Boolean(user) && row.user_id === user!.id;
+}
+
+/** Versi `milikBatch` yang mengembalikan penolakan siap kirim, atau `null` bila boleh. */
+export function tolakBatch(
+  user: UserRecord | null | undefined,
+  batchId: string,
+): { code: number; body: { error: string } } | null {
+  if (milikBatch(user, batchId)) return null;
+  return { code: 403, body: { error: 'Akses ditolak: batch ini bukan milik Anda' } };
+}

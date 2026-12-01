@@ -7,7 +7,7 @@
  */
 import { requireApiKey, requireAuth } from '../auth.js';
 import { BLAST_DASHBOARD_URL_BAWAAN } from '../panel-url.js';
-import { listMessagesPaged, getAllSettings, setSettings, getAllUserSettings, setUserSettings } from '../db.js';
+import { listMessagesPaged, pesanUntukDaftar, getAllSettings, setSettings, getAllUserSettings, setUserSettings } from '../db.js';
 import { simpanKonfigurasiMail, ujiKoneksiMail, kirimEmail, konfigurasiUntukKlien, PRESET_PROVIDER } from '../mailer.js';
 import { templateEmailUji, templateEmailUjiTeks, BRAND } from '../mail-templates.js';
 import { manager } from './konteks.js';
@@ -42,6 +42,7 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
       offset?: string;
       status?: string;
       phones?: string;
+      fields?: string;
     };
     const user = req.apiKeyUser!;
     const filterUserId = user.role === 'admin' ? undefined : user.id;
@@ -64,7 +65,10 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
       offset: query.offset ? Number(query.offset) : 0,
     });
 
-    return { messages: result.messages, total: result.total };
+    // mediaBase64 tidak pernah dikirim di daftar (diganti `hasMedia`);
+    // `fields=lite` memangkas lagi ke field tabel antrean.
+    const lite = query.fields === 'lite';
+    return { messages: result.messages.map((m) => pesanUntukDaftar(m, lite)), total: result.total };
   });
 
   // ============ Settings (Admin Only) ============

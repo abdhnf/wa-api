@@ -142,20 +142,29 @@ export function listInboundMessages(options: ListInboundOptions = {}): { message
   return { messages: rows.map(mapRow), total };
 }
 
+/**
+ * Saringan jenis chat untuk percakapan. Bawaan `private`: pesan grup punya
+ * `from_phone` = anggota pengirim, sehingga tanpa saringan ini pesan grup
+ * tercampur ke percakapan pribadi nomor itu dan ikut terhitung di `total`.
+ * `null` = semua jenis (perilaku lama).
+ */
+export type SaringanChat = InboundChatType | null;
+
 /** Satu percakapan: seluruh pesan masuk dari satu nomor pada satu sesi. */
-export function listConversation(sessionId: string, fromPhone: string, limit = 100): InboundMessage[] {
+export function listConversation(sessionId: string, fromPhone: string, limit = 100, chatType: SaringanChat = 'private'): InboundMessage[] {
+  const saring = chatType ? ' AND chat_type = ?' : '';
   const rows = db
     .prepare(
       `SELECT * FROM inbound_messages
-       WHERE session_id = ? AND from_phone = ?
+       WHERE session_id = ? AND from_phone = ?${saring}
        ORDER BY received_at DESC, rowid DESC LIMIT ?`
     )
-    .all(sessionId, fromPhone, Math.min(Math.max(limit, 1), 500)) as any[];
+    .all(sessionId, fromPhone, ...(chatType ? [chatType] : []), Math.min(Math.max(limit, 1), 500)) as any[];
   return rows.map(mapRow).reverse();
 }
 
 /** Ringkasan percakapan terakhir per nomor — untuk daftar inbox di panel. */
-export function listConversations(userId: string, limit = 50): Array<{
+export function listConversations(userId: string, limit = 50, chatType: SaringanChat = 'private'): Array<{
   sessionId: string;
   fromPhone: string;
   pushName: string | null;
@@ -163,22 +172,27 @@ export function listConversations(userId: string, limit = 50): Array<{
   lastAt: string;
   total: number;
 }> {
+  // Saringan yang sama dipasang di ketiga tingkat (baris, hitungan, pesan
+  // terakhir) supaya total dan pesan terakhir hanya dari jenis chat itu.
+  const sb = chatType ? ' AND b.chat_type = a.chat_type' : '';
+  const sc = chatType ? ' AND c.chat_type = a.chat_type' : '';
+  const sa = chatType ? ' AND a.chat_type = ?' : '';
   const rows = db
     .prepare(
       `SELECT session_id, from_phone, push_name, text, received_at,
               (SELECT COUNT(*) FROM inbound_messages b
-                WHERE b.session_id = a.session_id AND b.from_phone = a.from_phone) AS total
+                WHERE b.session_id = a.session_id AND b.from_phone = a.from_phone${sb}) AS total
        FROM inbound_messages a
-       WHERE user_id = ? AND from_phone IS NOT NULL
+       WHERE user_id = ? AND from_phone IS NOT NULL${sa}
          AND rowid = (
            SELECT rowid FROM inbound_messages c
-           WHERE c.session_id = a.session_id AND c.from_phone = a.from_phone
+           WHERE c.session_id = a.session_id AND c.from_phone = a.from_phone${sc}
            ORDER BY c.received_at DESC, c.rowid DESC LIMIT 1
          )
        ORDER BY received_at DESC
        LIMIT ?`
     )
-    .all(userId, Math.min(Math.max(limit, 1), 200)) as any[];
+    .all(userId, ...(chatType ? [chatType] : []), Math.min(Math.max(limit, 1), 200)) as any[];
 
   return rows.map((r) => ({
     sessionId: r.session_id,

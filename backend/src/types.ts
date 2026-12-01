@@ -85,6 +85,8 @@ export interface QueueSessionStatus {
   pauseReason?: string;
   /** true = jeda ikut menahan antrean prioritas (lihat PersistedPauseEntry.semua). */
   pauseAll?: boolean;
+  /** Asal jeda: `manual` (operator) atau `guard` (anti-ban). null bila tidak dijeda. */
+  pauseSource?: 'manual' | 'guard' | null;
   pendingCount: number;
   priorityPendingCount: number;
   vipPendingCount?: number; // Deprecated alias untuk backward compatibility

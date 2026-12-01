@@ -27,6 +27,12 @@ export interface PersistedPauseEntry {
    * yaitu perilaku jeda otomatis dari guard anti-ban.
    */
   semua?: boolean;
+  /**
+   * Siapa yang menjeda: `manual` = operator (panel/API), `guard` = guard
+   * anti-ban. Klien (mis. dashboard) hanya menawarkan "Lanjutkan" untuk jeda
+   * manual supaya tidak membuka jeda pelindung nomor.
+   */
+  sumber?: 'manual' | 'guard';
 }
 
 export interface PersistedPauseState {

@@ -8,8 +8,8 @@
 
 import { validatePhoneFormat } from '../session-manager.js';
 import { requireJwt, requireAuth } from '../auth.js';
-import { db, getUserById } from '../db.js';
-import { tolakSesi, idSesiMilik } from '../kepemilikan.js';
+import { db, getUserById, ringkasanBatch } from '../db.js';
+import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
 import { engine, manager } from './konteks.js';
 import type { FastifyInstance } from 'fastify';
@@ -348,38 +348,32 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
   });
 
   // ============ Batch Queue Controls (Jeda, Lanjut, dan Batalkan Per Kampanye/Batch) ============
-  /**
-   * Cek kepemilikan batch untuk kontrol kampanye.
-   *
-   * `batchId` dipilih klien dan berpola mudah ditebak, sedangkan endpoint
-   * pause/resume/clear sebelumnya hanya memakai requireAuth. Tanpa cek ini,
-   * user mana pun bisa menghentikan kampanye milik user lain (IDOR).
-   *
-   * Batch tanpa baris pesan (mis. sudah dibersihkan) tidak dapat diverifikasi
-   * kepemilikannya; batch seperti itu diperlakukan sebagai boleh diakses agar
-   * operasi bersih-bersih tetap idempoten. Operasi tersebut tidak merusak data
-   * karena tidak ada pesan yang tersisa untuk dibatalkan.
-   */
-  function userOwnsBatch(userId: string, role: string, batchId: string): boolean {
-    if (role === 'admin') return true;
-    const row = db.prepare('SELECT user_id FROM messages WHERE batch_id = ? LIMIT 1').get(batchId) as { user_id?: string } | undefined;
-    if (!row) return true;
-    return !row.user_id || row.user_id === userId;
-  }
+
 
   app.get('/api/v1/batches/:batchId/status', { preHandler: requireAuth }, async (req, reply) => {
     const { batchId } = req.params as { batchId: string };
-    if (!userOwnsBatch(req.apiKeyUser!.id, req.apiKeyUser!.role, batchId)) {
-      return reply.code(403).send({ error: 'Akses ditolak: batch ini bukan milik Anda' });
-    }
+    const tolak = tolakBatch(req.apiKeyUser, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
     return reply.send(manager.isBatchPaused(batchId));
+  });
+
+  // Ringkasan satu kampanye untuk polling dashboard: hitungan per status dari
+  // SQL atas seluruh pesan batch, daftar penerima tanpa payload (maks. 5.000),
+  // dan status jeda batch. Satu poll per kampanye, bukan per halaman tabel.
+  app.get('/api/v1/batches/:batchId/summary', { preHandler: requireAuth }, async (req, reply) => {
+    const { batchId } = req.params as { batchId: string };
+    const user = req.apiKeyUser!;
+    const tolak = tolakBatch(user, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    const ringkasan = ringkasanBatch(batchId, user.role === 'admin' ? undefined : user.id);
+    const jeda = manager.isBatchPaused(batchId);
+    return reply.send({ ...ringkasan, isPaused: jeda.isPaused, pauseReason: jeda.reason ?? null });
   });
 
   app.post('/api/v1/batches/:batchId/pause', { preHandler: requireAuth }, async (req, reply) => {
     const { batchId } = req.params as { batchId: string };
-    if (!userOwnsBatch(req.apiKeyUser!.id, req.apiKeyUser!.role, batchId)) {
-      return reply.code(403).send({ error: 'Akses ditolak: batch ini bukan milik Anda' });
-    }
+    const tolak = tolakBatch(req.apiKeyUser, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
     const body = (req.body || {}) as { reason?: string };
     const res = manager.pauseBatch(batchId, body.reason || 'Kampanye dijeda oleh pengguna');
     return reply.send(res);
@@ -387,18 +381,16 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
 
   app.post('/api/v1/batches/:batchId/resume', { preHandler: requireAuth }, async (req, reply) => {
     const { batchId } = req.params as { batchId: string };
-    if (!userOwnsBatch(req.apiKeyUser!.id, req.apiKeyUser!.role, batchId)) {
-      return reply.code(403).send({ error: 'Akses ditolak: batch ini bukan milik Anda' });
-    }
+    const tolak = tolakBatch(req.apiKeyUser, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
     const res = manager.resumeBatch(batchId);
     return reply.send(res);
   });
 
   app.post('/api/v1/batches/:batchId/clear', { preHandler: requireAuth }, async (req, reply) => {
     const { batchId } = req.params as { batchId: string };
-    if (!userOwnsBatch(req.apiKeyUser!.id, req.apiKeyUser!.role, batchId)) {
-      return reply.code(403).send({ error: 'Akses ditolak: batch ini bukan milik Anda' });
-    }
+    const tolak = tolakBatch(req.apiKeyUser, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
     const body = (req.body || {}) as { reason?: string };
     const res = manager.clearBatch(batchId, body.reason || 'Kampanye dibatalkan oleh pengguna');
     return reply.send(res);

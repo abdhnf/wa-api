@@ -10,20 +10,27 @@ import { mkdir, writeFile, unlink, stat, readFile } from 'node:fs/promises';
 import { join, resolve, extname } from 'node:path';
 import { requireApiKey, requireAuth } from '../auth.js';
 import { generateApiKey } from '../security.js';
-import { getMessageById, db, checkAndIncrementWeeklyQuota, checkAndIncrementQuota, refundQuota } from '../db.js';
+import { getMessageById, db, checkAndIncrementWeeklyQuota, checkAndIncrementQuota, refundQuota, pesanUntukDaftar, statistikPesan } from '../db.js';
 import { sendTextSchema, sendMediaSchema, sendLocationSchema, sendBulkSchema, parseBody } from './schemas.js';
 import { manager } from './konteks.js';
-import { tolakSesi } from '../kepemilikan.js';
+import { tolakSesi, tolakBatch } from '../kepemilikan.js';
 import { tandaiTakeoverOperator } from '../chatbot.js';
 import { MEDIA_DIR, MEDIA_TTL_MS, MEDIA_ID_PATTERN, resolveMediaMime, resolveMediaExtension, mediaAbsoluteUrl } from './media.js';
 import type { FastifyInstance } from 'fastify';
 
 export function daftarkanRutePesan(app: FastifyInstance): void {
+  // `batchId` dipilih klien. Tanpa cek ini, pengguna lain bisa menyisipkan pesan
+  // ke kampanye milik orang lain (ikut terkena pause/clear-nya, dan membuat
+  // pemilik batch tampak berbeda). Dicek sebelum kuota supaya tidak terpotong.
+  const tolakBatchKirim = (req: any, batchId?: string) => (batchId ? tolakBatch(req.apiKeyUser, batchId) : null);
+
   // ============ Messages (6 endpoints) — JWT panel ATAU X-API-Key ============
   app.post('/api/v1/messages/send', { preHandler: requireAuth }, async (req, reply) => {
     const parsed = parseBody(sendTextSchema, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     const { data } = parsed;
+    const tolak = tolakBatchKirim(req, data.batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
 
     const user = req.apiKeyUser!;
     const quota = checkAndIncrementWeeklyQuota(user.id);
@@ -50,6 +57,8 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     const parsed = parseBody(sendMediaSchema, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     const { data } = parsed;
+    const tolak = tolakBatchKirim(req, data.batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
 
     // Kuota periode (weekly/daily/monthly) — harus dicek untuk SEMUA mode kirim,
     // bukan hanya teks/bulk, supaya meter kuota tidak bisa dilewati lewat media.
@@ -78,6 +87,8 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     const parsed = parseBody(sendLocationSchema, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     const { data } = parsed;
+    const tolak = tolakBatchKirim(req, data.batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
 
     // Kuota periode — sama seperti mode teks/media.
     const quota = checkAndIncrementWeeklyQuota(user.id);
@@ -105,6 +116,8 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     const parsed = parseBody(sendBulkSchema, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     const { data } = parsed;
+    const tolak = tolakBatchKirim(req, data.batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
 
     const user = req.apiKeyUser!;
 
@@ -261,11 +274,56 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     }
   });
 
+  // Status seluruh pesan satu batch. Dulu tanpa cek pemilik: siapa pun bisa
+  // membaca isi pesan (dan mediaBase64) kampanye orang lain. Untuk polling
+  // kampanye besar pakai `GET /batches/:batchId/summary` yang tanpa payload.
   app.get('/api/v1/messages/status/bulk/:batchId', { preHandler: requireAuth }, async (req, reply) => {
     const { batchId } = req.params as { batchId: string };
-    const rows = db.prepare('SELECT payload FROM messages WHERE batch_id = ?').all(batchId) as any[];
-    const messages = rows.map((r) => JSON.parse(r.payload));
+    const user = req.apiKeyUser!;
+    const tolak = tolakBatch(user, batchId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    const rows = (user.role === 'admin'
+      ? db.prepare('SELECT payload FROM messages WHERE batch_id = ?').all(batchId)
+      : db.prepare('SELECT payload FROM messages WHERE batch_id = ? AND user_id = ?').all(batchId, user.id)) as any[];
+    const messages = rows.map((r) => pesanUntukDaftar(JSON.parse(r.payload)));
     return { batchId, total: messages.length, messages };
+  });
+
+  // Statistik pesan per rentang waktu, dihitung di SQL. Menggantikan pola
+  // dashboard yang menghitung metrik dari 50 pesan terakhir.
+  app.get('/api/v1/messages/stats', { preHandler: requireAuth }, async (req, reply) => {
+    const user = req.apiKeyUser!;
+    const q = (req.query || {}) as { since?: string; until?: string; groupBy?: string; sessionId?: string; scope?: string };
+    const now = Date.now();
+    const untilMs = q.until ? Date.parse(q.until) : now;
+    const sinceMs = q.since ? Date.parse(q.since) : untilMs - 86_400_000;
+    if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs)) {
+      return reply.code(400).send({ error: 'since/until harus tanggal ISO 8601 yang valid' });
+    }
+    if (sinceMs >= untilMs) return reply.code(400).send({ error: 'since harus lebih awal dari until' });
+    const groupBy = q.groupBy === 'day' ? 'day' : q.groupBy === undefined || q.groupBy === 'hour' ? 'hour' : null;
+    if (!groupBy) return reply.code(400).send({ error: "groupBy hanya 'hour' atau 'day'" });
+    const batasMs = groupBy === 'hour' ? 31 * 86_400_000 : 366 * 86_400_000;
+    if (untilMs - sinceMs > batasMs) {
+      return reply.code(400).send({ error: `Rentang maksimal ${groupBy === 'hour' ? '31 hari untuk groupBy=hour' : '366 hari untuk groupBy=day'}` });
+    }
+    if (q.scope === 'all' && user.role !== 'admin') {
+      return reply.code(403).send({ error: 'scope=all khusus admin' });
+    }
+    if (q.sessionId) {
+      const tolakS = tolakSesi(user, q.sessionId);
+      if (tolakS) return reply.code(tolakS.code).send(tolakS.body);
+    }
+    const since = new Date(sinceMs).toISOString();
+    const until = new Date(untilMs).toISOString();
+    const hasil = statistikPesan({
+      since,
+      until,
+      groupBy,
+      sessionId: q.sessionId || undefined,
+      filterUserId: q.scope === 'all' ? undefined : user.id,
+    });
+    return { since, until, groupBy, scope: q.scope === 'all' ? 'all' : 'user', ...hasil };
   });
 
   // ============ Webhooks ============
