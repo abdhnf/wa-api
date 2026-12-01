@@ -636,12 +636,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/sessions/:id/queue/status',
-  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, sedang diproses, dan status jeda.',
+  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, status jeda, dan hitungan per status. pauseSource menunjukkan asal jeda: manual (operator) atau guard (anti-ban); null bila tidak dijeda. Klien sebaiknya hanya menawarkan "Lanjutkan" untuk jeda manual.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET ${API_BASE}/sessions/sess-mttrskn5/queue/status \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"sessionId":"sess-mttrskn5","pending": 4,"sending": 1,"paused": false}',
+  response: '{"sessionId":"sess-mttrskn5","isPaused": true,"pauseReason":"Batas per jam tercapai","pauseAll": false,"pauseSource":"guard","pendingCount": 4,"priorityPendingCount": 0,"autoResumeInMs": 1200000,"byStatus":{"queued":4,"sent":120},"totalMessages": 124}',
  },
  {
   method: 'POST',
@@ -763,7 +763,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
  method: 'POST',
  path: '/messages/send',
- desc: 'Kirim pesan teks. Mendukung parameter priority ("high" atau"normal"). Nilai"auto" pada sessionId akan memilih sesi dari pool yang tersedia.',
+ desc: 'Kirim pesan teks. Mendukung parameter priority ("high" atau"normal"). Pesan yang membawa batchId selalu masuk antrean normal (priority high diabaikan) supaya tetap melewati guard anti-ban dan ikut jeda batch; aturan ini juga berlaku untuk send-media, send-location, dan retry. batchId milik pengguna lain ditolak 403. Nilai"auto" pada sessionId akan memilih sesi dari pool yang tersedia.',
  auth: 'JWT atau X-API-Key',
  curl: `curl -s -X POST ${API_BASE}/messages/send \\\n -H"X-API-Key: ${getUserApiKey()}" \\\n -H"Content-Type: application/json" \\\n -d '{"sessionId":"auto","to":"6281234567890","text":"Halo dari API Gateway!"}' | jq .`,
  body: '{\n"sessionId":"auto",\n"to":"6281234567890",\n"text":"Halo dari WhatsApp Gateway Baileys v7!",\n"priority":"normal"\n}',
@@ -851,12 +851,44 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/messages/status/bulk/:batchId',
-  desc: 'Status seluruh pesan dalam satu batch kampanye sekaligus.',
+  desc: 'Status seluruh pesan dalam satu batch kampanye sekaligus. Hanya batch milik sendiri (403 untuk batch pengguna lain); mediaBase64 tidak dikirim (diganti hasMedia). Untuk polling kampanye besar pakai GET /batches/:batchId/summary.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET ${API_BASE}/messages/status/bulk/batch_789 \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"batchId":"batch_789","total": 2,"messages": [{"id":"msg_abc123","status":"delivered"}]}',
+  response: '{"batchId":"batch_789","total": 2,"messages": [{"id":"msg_abc123","status":"delivered","hasMedia": false}]}',
+ },
+ {
+  method: 'GET',
+  path: '/messages/stats',
+  desc: 'Statistik pesan per rentang waktu, dihitung di SQL. Query: since & until (ISO 8601, bawaan 24 jam terakhir), groupBy=hour|day (hour maks. 31 hari, day maks. 366 hari), sessionId opsional, scope=all khusus admin (bawaan: pesan milik sendiri). Bucket memakai waktu pesan masuk antrean (UTC) dan status pesan saat ini; bucket kosong tetap dikirim. batches: maks. 200 kampanye terbaru dalam rentang.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -G ${API_BASE}/messages/stats \\\n
+ --data-urlencode"since=2026-12-01T00:00:00Z" \\\n
+ -d groupBy=hour \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"since":"2026-12-01T00:00:00.000Z","until":"2026-12-01T12:00:00.000Z","groupBy":"hour","scope":"user","total": 130,"byStatus":{"queued":4,"sent":100,"failed":2,"...":0},"buckets":[{"at":"2026-12-01T03:00:00.000Z","total":40,"sent":38,"failed":2,"...":0}],"batches":[{"batchId":"camp_12","total":120,"byStatus":{"sent":110,"queued":10,"...":0},"lastAt":"2026-12-01T09:12:00.000Z"}]}',
+ },
+ {
+  method: 'GET',
+  path: '/inbound/conversations',
+  desc: 'Ringkasan percakapan masuk: satu baris per nomor (pesan terakhir dan total). chatType=private|group|broadcast|all, bawaan private: pesan grup tidak lagi tercampur ke percakapan pribadi pengirimnya dan tidak ikut terhitung di total. all = perilaku lama.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s ${API_BASE}/inbound/conversations?limit=50 \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"conversations":[{"sessionId":"sess-mttrskn5","fromPhone":"6281234567890","pushName":"Budi","lastText":"Terima kasih","lastAt":"2026-12-01T09:00:00.000Z","total": 3}]}',
+ },
+ {
+  method: 'GET',
+  path: '/inbound/conversation',
+  desc: 'Riwayat pesan masuk dari satu nomor pada satu sesi. Query wajib sessionId dan fromPhone; chatType sama seperti /inbound/conversations (bawaan private).',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s"${API_BASE}/inbound/conversation?sessionId=sess-mttrskn5&fromPhone=6281234567890" \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"messages":[{"id":"in_abc","fromPhone":"6281234567890","chatType":"private","text":"Halo","receivedAt":"2026-12-01T09:00:00.000Z"}]}',
  }, ],
  },
  {
@@ -1296,6 +1328,16 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
   response: '{"isPaused": false, "reason": null, "activeCount": 0}',
  },
  {
+  method: 'GET',
+  path: '/batches/:batchId/summary',
+  desc: 'Ringkasan satu kampanye untuk polling: hitungan per status atas SELURUH pesan batch (dari SQL), pending (queued+pending+pacing+sending), done (true bila semua pesan sudah final), status jeda batch, dan daftar penerima tanpa payload maks. 5.000 baris (truncated=true bila lebih). updatedAt = waktu perubahan status terakhir.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X GET ${API_BASE}/batches/camp_12/summary \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"batchId":"camp_12","total": 3,"byStatus":{"queued":1,"pending":0,"pacing":0,"sending":0,"sent":1,"delivered":0,"read":0,"failed":1,"invalid_number":0,"not_registered":0,"cancelled":0},"pending": 1,"done": false,"truncated": false,"isPaused": false,"pauseReason": null,"recipients":[{"id":"msg_a1b2c3","to":"6281234567890","sessionId":"sess-mttrskn5","status":"sent","errorDetail": null,"createdAt":"2026-12-01T09:00:00.000Z","updatedAt":"2026-12-01T09:00:41.000Z"}]}',
+ },
+ {
   method: 'POST',
   path: '/batches/:batchId/pause',
   desc: 'Jeda seluruh pengiriman dalam satu batch kampanye. Parameter reason bersifat opsional.',
@@ -1331,12 +1373,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/messages/:sessionId',
-  desc: 'Riwayat pesan dengan paginasi dan filter. Gunakan nilai all atau auto pada sessionId untuk menggabungkan seluruh sesi.',
+  desc: 'Riwayat pesan dengan paginasi dan filter (limit maks. 200, offset, status, batchId, phones). Gunakan nilai all atau auto pada sessionId untuk menggabungkan seluruh sesi. mediaBase64 tidak pernah dikirim di daftar (diganti hasMedia). fields=lite hanya mengirim field tabel antrean dan memotong teks/caption ke 200 karakter.',
   auth: 'JWT atau X-API-Key',
-  curl: `curl -s -X GET ${API_BASE}/messages/all?limit=50&status=delivered&batchId=batch_789 \\\n
+  curl: `curl -s -X GET"${API_BASE}/messages/all?limit=50&status=delivered&batchId=batch_789&fields=lite" \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"messages": [{"id":"msg_abc123","to":"6281234567890","status":"delivered"}],"total": 1}',
+  response: '{"messages": [{"id":"msg_abc123","to":"6281234567890","status":"delivered","mode":"text","text":"Halo","hasMedia": false}],"total": 1}',
  },
  ],
 },

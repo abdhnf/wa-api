@@ -5,6 +5,50 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — sinkron kontrol kampanye dengan wa-broadcast-dashboard
+
+Dashboard mengendalikan kampanye lewat jeda per batch. Audit dashboard menemukan jeda/clear
+batch masih bisa kebobolan dan beberapa data dibaca dengan cara yang mahal atau tanpa cek pemilik.
+
+### Added
+
+- `GET /batches/:batchId/summary`: hitungan per status seluruh batch (SQL), `pending`, `done`,
+  status jeda batch, dan daftar penerima tanpa payload (maks. 5.000, `truncated`).
+- `GET /messages/stats?since&until&groupBy=hour|day[&sessionId][&scope=all]`: total, per status,
+  bucket waktu (UTC, bucket kosong ikut), dan ringkasan per batch. `scope=all` khusus admin.
+- `GET /messages/:sessionId?fields=lite`: hanya field tabel antrean, teks dipotong 200 karakter.
+- `pauseSource: 'manual' | 'guard' | null` di `GET /sessions/:id/queue/status` (disimpan di
+  status jeda; entri lama tanpa sumber dianggap `guard`, kecuali jeda `semua`).
+- `chatType=private|group|broadcast|all` di `/inbound/conversations` dan `/inbound/conversation`.
+
+### Changed
+
+- Daftar pesan (`GET /messages/:sessionId`, `/messages/status/bulk/:batchId`) tidak lagi
+  mengirim `mediaBase64`; diganti `hasMedia`.
+- `/inbound/conversations` dan `/inbound/conversation` bawaan `chatType=private`: pesan grup
+  tidak lagi tercampur ke percakapan pribadi pengirimnya, dan `total` tidak menghitungnya.
+  `chatType=all` untuk perilaku lama.
+- Pesan ber-`batchId` selalu antrean normal di semua jalur (`send`, `send-media`,
+  `send-location`, retry, start satuan, pemulihan saat restart).
+- `batchId` milik pengguna lain ditolak 403 di semua rute kirim (sebelum kuota dipotong).
+
+### Fixed
+
+- Jeda batch kini menahan pesan yang sedang pacing (dikembalikan `queued`, pesan lain di sesi
+  tetap jalan) dan pesan batch di antrean prioritas.
+- `clearBatch` ikut mengosongkan antrean prioritas dan membatalkan pesan batch yang sedang cek
+  nomor/pacing; `resumeBatch` ikut memicu sesi yang menyimpan pesan batch di antrean prioritas.
+- Pesan yang dibatalkan saat cek nomor tidak lagi kembali berstatus `pacing` atau terkirim
+  belakangan setelah ditahan guard.
+- `GET /messages/status/bulk/:batchId` kini memeriksa pemilik batch (sebelumnya siapa pun bisa
+  membaca isi pesan kampanye pengguna lain).
+
+### Catatan
+
+- `POST/GET/DELETE /sessions/:id/contact-graph/batch` (whitelist penerima per kampanye) tidak
+  berpengaruh lagi pada pengiriman sejak anggaran kontak baru menggantikan contact graph.
+  Endpoint dipertahankan hanya untuk kompatibilitas.
+
 ## [Unreleased] — penguatan anti-ban (docs/rancangan-penguatan-antiban.md)
 
 Audit menemukan beberapa guard yang tampil aktif tetapi tidak menahan apa pun, dan

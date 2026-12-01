@@ -10,9 +10,20 @@
  * daftarkanRuteInbox() saat menyusun aplikasi.
  */
 import { requireAuth } from '../auth.js';
-import { listInboundMessages, listConversation, listConversations, getSessionOwnerId } from '../db.js';
+import { listInboundMessages, listConversation, listConversations, getSessionOwnerId, type SaringanChat } from '../db.js';
 import { tolakSesi } from '../kepemilikan.js';
 import type { FastifyInstance } from 'fastify';
+
+/**
+ * `chatType` untuk rute percakapan: bawaan `private` (pesan grup tidak lagi
+ * tercampur ke percakapan pribadi pengirimnya), `all` = perilaku lama.
+ */
+function bacaSaringanChat(nilai?: string): SaringanChat | undefined {
+  if (nilai === undefined || nilai === '' || nilai === 'private') return 'private';
+  if (nilai === 'group' || nilai === 'broadcast') return nilai;
+  if (nilai === 'all') return null;
+  return undefined;
+}
 
 export function daftarkanRuteInbox(app: FastifyInstance): void {
   // Daftar pesan masuk, dengan filter opsional.
@@ -61,18 +72,22 @@ export function daftarkanRuteInbox(app: FastifyInstance): void {
 
   // Ringkasan percakapan: satu baris per nomor, pesan terakhirnya saja.
   // Dipakai daftar inbox di panel supaya tidak perlu mengunduh seluruh riwayat.
-  app.get('/api/v1/inbound/conversations', { preHandler: requireAuth }, async (req) => {
+  app.get('/api/v1/inbound/conversations', { preHandler: requireAuth }, async (req, reply) => {
     const user = req.apiKeyUser!;
-    const q = (req.query || {}) as { limit?: string; userId?: string };
+    const q = (req.query || {}) as { limit?: string; userId?: string; chatType?: string };
+    const chatType = bacaSaringanChat(q.chatType);
+    if (chatType === undefined) return reply.code(400).send({ error: "chatType hanya 'private', 'group', 'broadcast', atau 'all'" });
     const targetUserId = user.role === 'admin' ? (q.userId || user.id) : user.id;
     const limit = Math.max(1, Math.min(parseInt(q.limit || '50', 10) || 50, 200));
-    return { conversations: listConversations(targetUserId, limit) };
+    return { conversations: listConversations(targetUserId, limit, chatType) };
   });
 
   // Riwayat satu percakapan pada satu sesi.
   app.get('/api/v1/inbound/conversation', { preHandler: requireAuth }, async (req, reply) => {
     const user = req.apiKeyUser!;
-    const q = (req.query || {}) as { sessionId?: string; fromPhone?: string; limit?: string };
+    const q = (req.query || {}) as { sessionId?: string; fromPhone?: string; limit?: string; chatType?: string };
+    const chatType = bacaSaringanChat(q.chatType);
+    if (chatType === undefined) return reply.code(400).send({ error: "chatType hanya 'private', 'group', 'broadcast', atau 'all'" });
 
     if (!q.sessionId || !q.fromPhone) {
       return reply.code(400).send({ error: 'sessionId dan fromPhone wajib diisi' });
@@ -90,6 +105,6 @@ export function daftarkanRuteInbox(app: FastifyInstance): void {
     }
 
     const limit = Math.max(1, Math.min(parseInt(q.limit || '100', 10) || 100, 500));
-    return { messages: listConversation(q.sessionId, q.fromPhone, limit) };
+    return { messages: listConversation(q.sessionId, q.fromPhone, limit, chatType) };
   });
 }

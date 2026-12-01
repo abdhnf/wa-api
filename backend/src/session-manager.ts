@@ -26,6 +26,19 @@ import { DeliveryMetrics, type SessionMetricsReport } from './metrics.js';
 const STATUS_BISA_RETRY = new Set(['failed', 'invalid_number', 'not_registered', 'cancelled']);
 /** Status pesan yang belum keluar ke WhatsApp. */
 const STATUS_MENUNGGU = new Set(['queued', 'pending']);
+/** Status pesan yang sedang dikerjakan loop (cek nomor lalu pacing) dan masih bisa ditarik. */
+const STATUS_DAPAT_DIBATALKAN_SAAT_JALAN = new Set([...STATUS_MENUNGGU, 'pacing']);
+
+/**
+ * Prioritas yang benar-benar dipakai antrean. Pesan ber-`batchId` adalah bagian
+ * kampanye blast, jadi selalu `normal`: jalur prioritas tidak melewati guard
+ * blast (jam kirim, warm-up, anggaran kontak baru) dan tidak ikut jeda sesi.
+ * Ditegakkan di sini, bukan di tiap rute, supaya `/messages/send`, retry, dan
+ * pemulihan antrean saat restart tidak bisa menjadi celah.
+ */
+function prioritasEfektif(m: { priority?: string; batchId?: string }): 'high' | 'normal' {
+  return m.priority === 'high' && !m.batchId ? 'high' : 'normal';
+}
 
 /**
  * SessionManager: orchestrator tiap session WhatsApp.
@@ -47,8 +60,12 @@ export class SessionManager {
   private dipaksaJalan = new Set<string>();
   /** Pesan yang sedang dikerjakan loop pengiriman per sesi (pacing/mengetik). */
   private sedangDiproses = new Map<string, { id: string; prioritas: boolean }>();
-  /** Pesan yang dibatalkan saat sedang pacing; dicek tepat sebelum dikirim. */
-  private dibatalkanSaatJalan = new Set<string>();
+  /**
+   * Pesan yang dibatalkan saat sedang dikerjakan loop (cek nomor/pacing), beserta
+   * alasannya. Dicek tepat sebelum dikirim; status `cancelled` ditegaskan ulang
+   * karena loop bisa menimpanya menjadi `pacing` sesudah pembatalan.
+   */
+  private dibatalkanSaatJalan = new Map<string, string>();
   private antiban = new Map<string, {
     rateLimiter: RateLimiter;
     warmup: WarmUp;
@@ -427,6 +444,7 @@ export class SessionManager {
     // Kembalikan status menjadi pending, hapus error lama, dan enqueue kembali
     const refreshed: OutboundMessage = {
       ...raw,
+      priority: prioritasEfektif(raw),
       status: 'queued',
       errorDetail: undefined,
       timestamp: new Date().toISOString(),
@@ -474,7 +492,7 @@ export class SessionManager {
     }
 
     const sid = raw.sessionId;
-    const msg = this.keluarkanDariAntrean(sid, messageId) ?? { ...raw, status: 'queued' as const };
+    const msg = this.keluarkanDariAntrean(sid, messageId) ?? { ...raw, priority: prioritasEfektif(raw), status: 'queued' as const };
     const antrean = msg.priority === 'high' ? this.priorityQueues : this.normalQueues;
     if (!antrean.has(sid)) antrean.set(sid, []);
     antrean.get(sid)!.unshift(msg);
@@ -503,7 +521,7 @@ export class SessionManager {
     const sid = raw.sessionId;
     const dikeluarkan = this.keluarkanDariAntrean(sid, messageId);
     if (!dikeluarkan && this.sedangDiproses.get(sid)?.id === messageId) {
-      this.dibatalkanSaatJalan.add(messageId);
+      this.dibatalkanSaatJalan.set(messageId, reason);
     }
     this.dipaksaJalan.delete(messageId);
     updateMessageStatus(messageId, 'cancelled', reason);
@@ -512,7 +530,7 @@ export class SessionManager {
   }
 
   async enqueue(msg: Omit<OutboundMessage, 'id' | 'status' | 'jitterDelayMs' | 'timestamp'>): Promise<OutboundMessage> {
-    const priority = msg.priority === 'high' ? 'high' : 'normal';
+    const priority = prioritasEfektif(msg);
     const full: OutboundMessage = {
       ...msg,
       id: `msg_${crypto.randomUUID().slice(0, 12)}`,
@@ -555,6 +573,7 @@ export class SessionManager {
 
     for (const msg of pending) {
       sids.add(msg.sessionId);
+      msg.priority = prioritasEfektif(msg);
       if (msg.priority === 'high') {
         if (!this.priorityQueues.has(msg.sessionId)) this.priorityQueues.set(msg.sessionId, []);
         this.priorityQueues.get(msg.sessionId)!.push(msg);
@@ -601,6 +620,9 @@ export class SessionManager {
         reason: v.reason,
         needsResumeAt: v.needsResumeAt,
         semua: v.semua,
+        // Entri lama belum punya `sumber`. `semua` hanya pernah diset operator;
+        // selain itu dianggap guard supaya klien tidak menawarkan membukanya.
+        sumber: v.sumber ?? (v.semua ? 'manual' : 'guard'),
       });
       restored++;
 
@@ -705,7 +727,12 @@ export class SessionManager {
     opsi: { manual?: boolean; semua?: boolean } = {},
   ): { success: boolean; status: QueueSessionStatus } {
     if (opsi.manual) this.batalkanAutoResume(sessionId);
-    this.pausedSessions.set(sessionId, { isPaused: true, reason, semua: opsi.semua || undefined });
+    this.pausedSessions.set(sessionId, {
+      isPaused: true,
+      reason,
+      semua: opsi.semua || undefined,
+      sumber: opsi.manual ? 'manual' : 'guard',
+    });
     this.persistQueuePauseState();
     console.log(`[session:${sessionId}] ⏸️ ${opsi.semua ? 'Seluruh antrean' : 'Antrean blast'} di-pause: ${reason}`);
     return { success: true, status: this.getQueueStatus(sessionId) };
@@ -741,12 +768,18 @@ export class SessionManager {
     this.persistQueuePauseState();
     console.log(`[batch:${batchId}] ▶️ Antrean batch di-resume`);
     // Picu processQueue pada seluruh sesi yang menyimpan pesan dari batch ini
-    for (const [sid, queue] of this.normalQueues.entries()) {
-      if (queue.some((m) => m.batchId === batchId)) {
-        void this.processQueue(sid);
+    const sesi = new Set<string>();
+    for (const antrean of [this.normalQueues, this.priorityQueues]) {
+      for (const [sid, queue] of antrean.entries()) {
+        if (queue.some((m) => m.batchId === batchId)) sesi.add(sid);
       }
     }
+    for (const sid of sesi) void this.processQueue(sid);
     return { success: true, batchId, isPaused: false };
+  }
+
+  private isBatchDijeda(batchId?: string): boolean {
+    return Boolean(batchId && this.pausedBatches.get(batchId)?.isPaused);
   }
 
   /** Cek apakah sebuah batch sedang dijeda dan berapa sisa antreannya */
@@ -785,6 +818,7 @@ export class SessionManager {
       isPaused: Boolean(pauseInfo?.isPaused),
       pauseReason: pauseInfo?.reason,
       pauseAll: Boolean(pauseInfo?.isPaused && pauseInfo.semua),
+      pauseSource: pauseInfo?.isPaused ? (pauseInfo.sumber ?? 'guard') : null,
       pendingCount,
       priorityPendingCount,
       vipPendingCount: priorityPendingCount,
@@ -840,8 +874,8 @@ export class SessionManager {
     let count = dibatalkan.length;
 
     const jalan = this.sedangDiproses.get(sessionId);
-    if (jalan && (semua || !jalan.prioritas) && getMessageById(jalan.id)?.status === 'pacing') {
-      this.dibatalkanSaatJalan.add(jalan.id);
+    if (jalan && (semua || !jalan.prioritas) && STATUS_DAPAT_DIBATALKAN_SAAT_JALAN.has(getMessageById(jalan.id)?.status ?? '')) {
+      this.dibatalkanSaatJalan.set(jalan.id, reason);
       updateMessageStatus(jalan.id, 'cancelled', reason);
       count++;
     }
@@ -856,17 +890,30 @@ export class SessionManager {
   /** Bersihkan / batalkan antrean batch lintas semua sesi yang memprosesnya */
   clearBatch(batchId: string, reason = 'Kampanye dibatalkan oleh pengguna'): { success: boolean; batchId: string; clearedCount: number } {
     let totalCleared = 0;
-    for (const [sid, queue] of this.normalQueues.entries()) {
-      const remaining: OutboundMessage[] = [];
-      for (const msg of queue) {
-        if (msg.batchId === batchId) {
-          updateMessageStatus(msg.id, 'cancelled', reason);
-          totalCleared++;
-        } else {
-          remaining.push(msg);
+    for (const antrean of [this.normalQueues, this.priorityQueues]) {
+      for (const [sid, queue] of antrean.entries()) {
+        const remaining: OutboundMessage[] = [];
+        for (const msg of queue) {
+          if (msg.batchId === batchId) {
+            this.dipaksaJalan.delete(msg.id);
+            updateMessageStatus(msg.id, 'cancelled', reason);
+            totalCleared++;
+          } else {
+            remaining.push(msg);
+          }
         }
+        antrean.set(sid, remaining);
       }
-      this.normalQueues.set(sid, remaining);
+    }
+    // Pesan batch ini yang sedang dikerjakan loop (cek nomor/pacing) ikut
+    // dibatalkan; tanpa ini ia tetap terkirim setelah kampanye dihentikan.
+    for (const [sid, jalan] of this.sedangDiproses.entries()) {
+      const raw = getMessageById(jalan.id);
+      if (raw?.batchId !== batchId || !STATUS_DAPAT_DIBATALKAN_SAAT_JALAN.has(raw.status)) continue;
+      this.dibatalkanSaatJalan.set(jalan.id, reason);
+      updateMessageStatus(jalan.id, 'cancelled', reason);
+      totalCleared++;
+      console.log(`[session:${sid}][batch:${batchId}] 🛑 Pesan ${jalan.id} yang sedang diproses ikut dibatalkan.`);
     }
     this.pausedBatches.delete(batchId);
     this.persistQueuePauseState();
@@ -1384,6 +1431,14 @@ export class SessionManager {
     const selesaiDikerjakan = () => {
       const jalan = this.sedangDiproses.get(sessionId);
       if (!jalan) return;
+      // Pesan yang dibatalkan saat cek nomor bisa dikembalikan ke antrean oleh
+      // guard yang menahannya. Tanpa pembersihan ini ia kehilangan tanda batal
+      // dan terkirim belakangan walau statusnya di DB sudah `cancelled`.
+      const alasanBatal = this.dibatalkanSaatJalan.get(jalan.id);
+      if (alasanBatal !== undefined) {
+        this.keluarkanDariAntrean(sessionId, jalan.id);
+        updateMessageStatus(jalan.id, 'cancelled', alasanBatal);
+      }
       this.dipaksaJalan.delete(jalan.id);
       this.dibatalkanSaatJalan.delete(jalan.id);
       this.sedangDiproses.delete(sessionId);
@@ -1417,8 +1472,12 @@ export class SessionManager {
         const prioritasDitahan = Boolean(pauseInfo?.isPaused && pauseInfo.semua);
         const priorityQueue = this.priorityQueues.get(sessionId);
         let dipaksa: { msg: OutboundMessage; prioritas: boolean } | undefined;
-        if (priorityQueue && priorityQueue.length > 0 && !prioritasDitahan) {
-          msg = priorityQueue.shift();
+        // Pesan prioritas dari batch yang dijeda dilewati (tetap di antrean).
+        const idxPrioritas = priorityQueue && !prioritasDitahan
+          ? priorityQueue.findIndex((m) => !this.isBatchDijeda(m.batchId))
+          : -1;
+        if (idxPrioritas >= 0) {
+          msg = priorityQueue!.splice(idxPrioritas, 1)[0];
           isHighPriority = true;
         } else if ((dipaksa = this.ambilPesanDipaksa(sessionId))) {
           // 1b. Start satuan: lolos dari jeda sesi dan jeda batch.
@@ -1442,7 +1501,7 @@ export class SessionManager {
           const candidateIndices: number[] = [];
           for (let i = 0; i < normalQueue.length; i++) {
             const bId = normalQueue[i].batchId;
-            if (!bId || !this.pausedBatches.get(bId)?.isPaused) {
+            if (!this.isBatchDijeda(bId)) {
               candidateIndices.push(i);
             }
           }
@@ -1824,16 +1883,16 @@ export class SessionManager {
         // 6b. Jeda aman bisa sampai 60 detik. Operator yang menekan Stop atau
         // Jeda selama itu mengharapkan pesan ini TIDAK keluar, jadi keduanya
         // diperiksa lagi tepat sebelum dikirim.
-        if (this.dibatalkanSaatJalan.has(msg.id)) {
+        const alasanBatal = this.dibatalkanSaatJalan.get(msg.id);
+        if (alasanBatal !== undefined) {
+          updateMessageStatus(msg.id, 'cancelled', alasanBatal);
           console.log(`[session:${sessionId}] 🛑 Pesan ${msg.id} dibatalkan saat pacing — tidak dikirim.`);
           continue;
         }
         const jedaSekarang = this.pausedSessions.get(sessionId);
-        if (
-          jedaSekarang?.isPaused &&
-          (!isHighPriority || jedaSekarang.semua) &&
-          !this.dipaksaJalan.has(msg.id)
-        ) {
+        const tertahanJedaSesi = Boolean(jedaSekarang?.isPaused && (!isHighPriority || jedaSekarang.semua));
+        const tertahanJedaBatch = this.isBatchDijeda(msg.batchId);
+        if ((tertahanJedaSesi || tertahanJedaBatch) && !this.dipaksaJalan.has(msg.id)) {
           kembalikanKeAntrean(msg.id);
           msg.status = 'queued';
           if (isHighPriority) {
@@ -1842,8 +1901,13 @@ export class SessionManager {
           } else {
             this.holdMessageAtFront(sessionId, msg);
           }
-          console.log(`[session:${sessionId}] ⏸️ Antrean dijeda saat pesan ${msg.id} pacing — dikembalikan ke antrean.`);
-          break;
+          if (tertahanJedaSesi) {
+            console.log(`[session:${sessionId}] ⏸️ Antrean dijeda saat pesan ${msg.id} pacing — dikembalikan ke antrean.`);
+            break;
+          }
+          // Jeda batch hanya menahan batch itu; pesan lain di sesi ini tetap jalan.
+          console.log(`[session:${sessionId}][batch:${msg.batchId}] ⏸️ Batch dijeda saat pesan ${msg.id} pacing — dikembalikan ke antrean.`);
+          continue;
         }
 
         // 7. Kirim ke WhatsApp Socket

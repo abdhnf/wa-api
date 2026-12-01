@@ -435,3 +435,199 @@ export function simpanCekNomor(nomor: string, ada: boolean, now = Date.now()): v
     'INSERT INTO cek_nomor_wa (nomor, ada, dicek_pada) VALUES (?, ?, ?) ON CONFLICT(nomor) DO UPDATE SET ada = excluded.ada, dicek_pada = excluded.dicek_pada',
   ).run(nomor, ada ? 1 : 0, now);
 }
+
+// ============ Bentuk respons ringan untuk klien (dashboard) ============
+
+/** Status yang berarti pesan belum selesai diproses (masih bisa berubah). */
+export const STATUS_BELUM_SELESAI = ['pending', 'queued', 'pacing', 'sending'];
+
+/** Kunci byStatus yang selalu ada (bernilai 0 bila kosong) supaya klien tidak perlu menebak. */
+const STATUS_DASAR = ['queued', 'pending', 'pacing', 'sending', 'sent', 'delivered', 'read', 'failed', 'invalid_number', 'not_registered', 'cancelled'];
+
+function byStatusKosong(): Record<string, number> {
+  return Object.fromEntries(STATUS_DASAR.map((s) => [s, 0]));
+}
+
+const PANJANG_TEKS_LITE = 200;
+
+/**
+ * Siapkan pesan untuk respons daftar.
+ *
+ * `mediaBase64` selalu dibuang dan diganti `hasMedia`: isinya bisa beberapa
+ * megabyte per baris dan tidak ada klien yang membacanya dari daftar. Dengan
+ * `lite`, hanya field yang dipakai tabel antrean yang dikirim dan teks dipotong.
+ */
+export function pesanUntukDaftar(m: OutboundMessage, lite = false): Record<string, unknown> {
+  const { mediaBase64, ...sisa } = m;
+  const hasMedia = Boolean(mediaBase64 || m.mediaUrl);
+  if (!lite) return { ...sisa, hasMedia };
+  const potong = (t?: string) => (t && t.length > PANJANG_TEKS_LITE ? `${t.slice(0, PANJANG_TEKS_LITE)}…` : t);
+  return {
+    id: m.id,
+    sessionId: m.sessionId,
+    batchId: m.batchId,
+    to: m.to,
+    mode: m.mode,
+    status: m.status,
+    priority: m.priority,
+    errorDetail: m.errorDetail,
+    timestamp: m.timestamp,
+    statusTimes: m.statusTimes,
+    jitterDelayMs: m.jitterDelayMs,
+    text: potong(m.text),
+    caption: potong(m.caption),
+    name: m.name,
+    fileName: m.fileName,
+    mediaType: m.mediaType,
+    hasMedia,
+  };
+}
+
+/** Batas penerima yang dikembalikan `ringkasanBatch`. */
+export const BATAS_PENERIMA_RINGKASAN = 5000;
+
+/**
+ * Ringkasan satu kampanye dalam satu query: hitungan per status atas SELURUH
+ * pesan batch, plus daftar penerima tanpa payload (maks. 5.000 baris).
+ *
+ * `filterUserId` diisi untuk non-admin supaya baris milik pengguna lain yang
+ * kebetulan memakai batchId yang sama tidak ikut terbaca.
+ */
+export function ringkasanBatch(batchId: string, filterUserId?: string): {
+  batchId: string;
+  total: number;
+  byStatus: Record<string, number>;
+  pending: number;
+  done: boolean;
+  truncated: boolean;
+  recipients: Array<{ id: string; to: string; sessionId: string; status: string; errorDetail: string | null; createdAt: string; updatedAt: string }>;
+} {
+  const where = filterUserId ? 'batch_id = ? AND user_id = ?' : 'batch_id = ?';
+  const params = filterUserId ? [batchId, filterUserId] : [batchId];
+
+  const byStatus = byStatusKosong();
+  let total = 0;
+  for (const r of db.prepare(`SELECT status, COUNT(*) AS c FROM messages WHERE ${where} GROUP BY status`).all(...params) as any[]) {
+    const n = Number(r.c) || 0;
+    byStatus[String(r.status)] = n;
+    total += n;
+  }
+  const pending = STATUS_BELUM_SELESAI.reduce((acc, s) => acc + (byStatus[s] || 0), 0);
+
+  // json_extract supaya payload (termasuk mediaBase64) tidak ikut disalin ke JS.
+  const rows = db.prepare(
+    `SELECT id, recipient, session_id, status, created_at,
+            json_extract(payload, '$.errorDetail') AS err,
+            json_extract(payload, '$.statusTimes') AS st
+       FROM messages WHERE ${where}
+      ORDER BY created_at ASC, rowid ASC
+      LIMIT ?`,
+  ).all(...params, BATAS_PENERIMA_RINGKASAN) as any[];
+
+  const recipients = rows.map((r) => {
+    let terakhir = 0;
+    try {
+      const st = r.st ? JSON.parse(r.st) : null;
+      if (st && typeof st === 'object') {
+        for (const v of Object.values(st)) if (typeof v === 'number' && v > terakhir) terakhir = v;
+      }
+    } catch {}
+    return {
+      id: r.id as string,
+      to: r.recipient as string,
+      sessionId: r.session_id as string,
+      status: r.status as string,
+      errorDetail: (r.err as string | null) || null,
+      createdAt: r.created_at as string,
+      updatedAt: terakhir > 0 ? new Date(terakhir).toISOString() : (r.created_at as string),
+    };
+  });
+
+  return { batchId, total, byStatus, pending, done: total > 0 && pending === 0, truncated: total > recipients.length, recipients };
+}
+
+export interface OpsiStatistikPesan {
+  since: string;
+  until: string;
+  groupBy: 'hour' | 'day';
+  sessionId?: string;
+  /** Kosong = semua pengguna (khusus admin dengan scope=all). */
+  filterUserId?: string;
+}
+
+/**
+ * Statistik pesan dalam rentang waktu, dihitung di SQL.
+ *
+ * Bucket memakai `created_at` (waktu pesan masuk antrean, UTC) dan status
+ * pesan SAAT INI. Jadi pesan yang masuk pukul 10 lalu terkirim pukul 11 tetap
+ * terhitung `sent` di bucket pukul 10.
+ */
+export function statistikPesan(o: OpsiStatistikPesan): {
+  total: number;
+  byStatus: Record<string, number>;
+  buckets: Array<Record<string, number | string>>;
+  batches: Array<{ batchId: string; total: number; byStatus: Record<string, number>; lastAt: string }>;
+} {
+  const where = ['created_at >= ?', 'created_at < ?'];
+  const params: any[] = [o.since, o.until];
+  if (o.filterUserId) { where.push('user_id = ?'); params.push(o.filterUserId); }
+  if (o.sessionId) { where.push('session_id = ?'); params.push(o.sessionId); }
+  const clause = where.join(' AND ');
+
+  const byStatus = byStatusKosong();
+  let total = 0;
+  for (const r of db.prepare(`SELECT status, COUNT(*) AS c FROM messages WHERE ${clause} GROUP BY status`).all(...params) as any[]) {
+    const n = Number(r.c) || 0;
+    byStatus[String(r.status)] = n;
+    total += n;
+  }
+
+  // Baris lama ber-created_at `YYYY-MM-DD HH:MM:SS` (datetime('now')); spasi
+  // diganti 'T' supaya masuk bucket yang sama dengan baris ISO.
+  const panjang = o.groupBy === 'day' ? 10 : 13;
+  const ekor = o.groupBy === 'day' ? 'T00:00:00.000Z' : ':00:00.000Z';
+  const bucketMap = new Map<string, Record<string, number | string>>();
+  for (const r of db.prepare(
+    `SELECT replace(substr(created_at, 1, ${panjang}), ' ', 'T') AS b, status, COUNT(*) AS c
+       FROM messages WHERE ${clause} GROUP BY b, status`,
+  ).all(...params) as any[]) {
+    const at = `${r.b}${ekor}`;
+    let bucket = bucketMap.get(at);
+    if (!bucket) {
+      bucket = { at, total: 0, ...byStatusKosong() };
+      bucketMap.set(at, bucket);
+    }
+    const n = Number(r.c) || 0;
+    bucket[String(r.status)] = ((bucket[String(r.status)] as number) || 0) + n;
+    bucket.total = (bucket.total as number) + n;
+  }
+
+  // Bucket kosong diisi supaya grafik tidak melompati jam tanpa pesan.
+  const buckets: Array<Record<string, number | string>> = [];
+  const langkah = o.groupBy === 'day' ? 86_400_000 : 3_600_000;
+  const awal = new Date(o.since);
+  if (o.groupBy === 'day') awal.setUTCHours(0, 0, 0, 0); else awal.setUTCMinutes(0, 0, 0);
+  for (let t = awal.getTime(); t < Date.parse(o.until); t += langkah) {
+    const at = new Date(t).toISOString();
+    buckets.push(bucketMap.get(at) ?? { at, total: 0, ...byStatusKosong() });
+  }
+
+  const batchMap = new Map<string, { batchId: string; total: number; byStatus: Record<string, number>; lastAt: string }>();
+  for (const r of db.prepare(
+    `SELECT batch_id, status, COUNT(*) AS c, MAX(created_at) AS last_at
+       FROM messages WHERE ${clause} AND batch_id IS NOT NULL GROUP BY batch_id, status`,
+  ).all(...params) as any[]) {
+    let b = batchMap.get(r.batch_id);
+    if (!b) {
+      b = { batchId: r.batch_id, total: 0, byStatus: byStatusKosong(), lastAt: r.last_at };
+      batchMap.set(r.batch_id, b);
+    }
+    const n = Number(r.c) || 0;
+    b.byStatus[String(r.status)] = n;
+    b.total += n;
+    if (r.last_at > b.lastAt) b.lastAt = r.last_at;
+  }
+  const batches = [...batchMap.values()].sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1)).slice(0, 200);
+
+  return { total, byStatus, buckets, batches };
+}
