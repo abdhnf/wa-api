@@ -11,6 +11,7 @@ import { requireJwt, requireAuth } from '../auth.js';
 import { db, getUserById, ringkasanBatch } from '../db.js';
 import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
+import { antiBanSettingsSchema, parseBody } from './schemas.js';
 import { engine, manager } from './konteks.js';
 import type { FastifyInstance } from 'fastify';
 
@@ -198,6 +199,82 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     } catch (err: any) {
       return reply.code(500).send({ error: err.message || 'Gagal reset cooldown' });
     }
+  });
+
+  /**
+   * Setelan anti-ban ringkas untuk klien lain (wa-broadcast-dashboard):
+   * preset, jam kirim, batas kirim, kuota kontak baru, rasio balasan, warm-up,
+   * dan apa yang boleh diubah pemanggil. Status lengkap tetap di GET /antiban.
+   */
+  app.get('/api/v1/sessions/:id/antiban/settings', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakSesi(req.apiKeyUser, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+
+    const settings = manager.getAntiBanSettings(id, { isAdmin: req.apiKeyUser?.role === 'admin' });
+    if (!settings) return reply.code(404).send({ error: 'Session tidak ditemukan' });
+    return settings;
+  });
+
+  /**
+   * Ubah sebagian setelan anti-ban. Urutan: preset/config dulu, lalu jam kirim,
+   * supaya jendela jam kirim khusus sesi tidak tertimpa preset.
+   */
+  app.patch('/api/v1/sessions/:id/antiban/settings', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakSesi(req.apiKeyUser, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+
+    const parsed = parseBody(antiBanSettingsSchema, req.body);
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    const data = parsed.data;
+    const isAdmin = req.apiKeyUser?.role === 'admin';
+
+    if ((data.preset === 'custom' || data.config) && !isAdmin) {
+      return reply.code(403).send({
+        error: 'Akses ditolak: preset Custom dan penyetelan angka hanya untuk Admin. Pilih Strict, Balanced, atau Broadcast.',
+      });
+    }
+
+    const sebelum = manager.getAntiBanSettings(id, { isAdmin });
+    if (!sebelum) return reply.code(404).send({ error: 'Session tidak ditemukan' });
+    catatNilaiSebelum(req, { preset: sebelum.preset, jamKirim: sebelum.jamKirim });
+
+    try {
+      if (data.config) {
+        manager.updateAntiBanSettings(id, 'custom', data.config);
+      } else if (data.preset) {
+        manager.updateAntiBanSettings(id, data.preset);
+      }
+      if (data.jamKirim) {
+        manager.setJamKirimSetelan(id, data.jamKirim);
+      }
+    } catch (err: any) {
+      return reply.code(500).send({ error: err.message || 'Gagal mengubah setelan anti-ban' });
+    }
+    return { success: true, ...manager.getAntiBanSettings(id, { isAdmin }) };
+  });
+
+  /**
+   * Bypass jam kirim blast per sesi. Pemilik sesi boleh mengubahnya, sama
+   * seperti memilih preset: ini satu sakelar, bukan penyetelan angka mentah.
+   * Guard lain (kuota, kontak baru, warm-up, risiko) tetap berlaku.
+   */
+  app.put('/api/v1/sessions/:id/antiban/jam-kirim-bypass', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakSesi(req.apiKeyUser, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+
+    const body = (req.body || {}) as { enabled?: unknown };
+    if (typeof body.enabled !== 'boolean') {
+      return reply.code(400).send({ error: 'Field enabled (boolean) wajib diisi' });
+    }
+    const sebelum = manager.getAntiBanStatus(id);
+    if (!sebelum) return reply.code(404).send({ error: 'Session tidak ditemukan' });
+    catatNilaiSebelum(req, { jamKirimBypass: sebelum.jamKirim.bypass });
+
+    const antiBan = manager.setJamKirimBypass(id, body.enabled);
+    return { success: true, sessionId: id, antiBan };
   });
 
   app.post('/api/v1/sessions', { preHandler: requireAuth }, async (req, reply) => {

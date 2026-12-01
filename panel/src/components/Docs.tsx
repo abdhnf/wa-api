@@ -636,12 +636,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/sessions/:id/queue/status',
-  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, status jeda, dan hitungan per status. pauseSource menunjukkan asal jeda: manual (operator) atau guard (anti-ban); null bila tidak dijeda. Klien sebaiknya hanya menawarkan "Lanjutkan" untuk jeda manual.',
+  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, status jeda, dan hitungan per status. pauseSource menunjukkan asal jeda: manual (operator) atau guard (anti-ban); null bila tidak dijeda. Klien sebaiknya hanya menawarkan "Lanjutkan" untuk jeda manual. pauseBatchOnly=true berarti jeda hanya menahan pesan ber-batchId (jeda jam kirim); pesan satuan tetap jalan.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET ${API_BASE}/sessions/sess-mttrskn5/queue/status \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"sessionId":"sess-mttrskn5","isPaused": true,"pauseReason":"Batas per jam tercapai","pauseAll": false,"pauseSource":"guard","pendingCount": 4,"priorityPendingCount": 0,"autoResumeInMs": 1200000,"byStatus":{"queued":4,"sent":120},"totalMessages": 124}',
+  response: '{"sessionId":"sess-mttrskn5","isPaused": true,"pauseReason":"Batas per jam tercapai","pauseAll": false,"pauseSource":"guard","pauseBatchOnly": false,"pendingCount": 4,"priorityPendingCount": 0,"autoResumeInMs": 1200000,"byStatus":{"queued":4,"sent":120},"totalMessages": 124}',
  },
  {
   method: 'POST',
@@ -682,12 +682,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  label: 'Anti-Ban Engine',
  category: 'api',
  icon: <Sliders size={15} />,
- intro: 'Anti-ban engine menahan antrean blast lewat: warm-up 14 hari, kuota menit/jam/hari, anggaran kontak baru (penerima yang belum pernah mengirim pesan, dipotong bila rasio balasan rendah atau ada lonjakan blokir), jam kirim, timelock 463/475, reply ratio, ban recovery, dan skor risiko critical. Balasan chatbot & inbox (antrean prioritas) hanya kena jeda mengetik. Lihat docs/rancangan-penguatan-antiban.md.',
+ intro: 'Anti-ban engine menahan antrean blast lewat: warm-up 14 hari, kuota menit/jam/hari, kuota kontak baru (penerima yang belum pernah mengirim pesan, dipotong bila rasio balasan rendah atau ada lonjakan blokir), jam kirim (hanya untuk pesan ber-batchId; pesan satuan tetap jalan maks. 20/jam secara bawaan; bisa diabaikan per sesi), timelock 463/475, reply ratio, ban recovery, dan skor risiko critical. Balasan chatbot & inbox (antrean prioritas) hanya kena jeda mengetik. Lihat docs/rancangan-penguatan-antiban.md.',
  endpoints: [
  {
  method: 'GET',
  path: '/sessions/:id/antiban',
- desc: 'Ambil status detail anti-ban sesi: warm-up, kuota, anggaran kontak baru (kontakBaru), jam kirim (jamKirim), timelock, reply ratio, dan skor risiko.',
+ desc: 'Ambil status detail anti-ban sesi: warm-up, kuota, kuota kontak baru (kontakBaru), jam kirim (jamKirim: jendela efektif, jendelaPreset, sumberJendela, buka, msSampaiBuka, bypass, pesanSatuanIkut, batasPesanSatuanPerJam, pesanSatuanLuarJam1Jam), timelock, reply ratio, dan skor risiko.',
  auth: 'JWT atau X-API-Key',
  curl: `curl -s ${API_BASE}/sessions/sess-mttrskn5/antiban \\\n -H"X-API-Key: ${getUserApiKey()}" | jq .`,
  response: '{"sessionId":"sess-mttrskn5","antiBan": {"warmup": {"day": 1,"todayLimit": 20,"todaySent": 3},"rateLimiter": {"lastMinute": 0,"lastHour": 3},"timelock": {"isActive": false},"circadianMultiplier": 1.02,"reconnectMultiplier": 1.0,"recovery": {"currentPhase":"normal"}}}',
@@ -718,6 +718,40 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  | jq .`,
   body: '{\n"jid":"6281234567890@s.whatsapp.net"\n}',
   response: '{"success": true,"sessionId":"sess-mttrskn5","replyRatio": {"cooldownActive": false}}',
+ },
+ {
+  method: 'GET',
+  path: '/sessions/:id/antiban/settings',
+  desc: 'Setelan anti-ban ringkas untuk klien lain (mis. wa-broadcast-dashboard): preset aktif + daftar preset dengan angkanya, jam kirim (jendela efektif, sumber, buka/tutup, bypass, aturan pesan satuan), batas kirim + pemakaian, kuota kontak baru, rasio balasan, warm-up, dan izin (apa yang boleh diubah pemanggil). Status lengkap tetap di GET /sessions/:id/antiban.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s ${API_BASE}/sessions/sess-mttrskn5/antiban/settings \\\n -H"X-API-Key: ${getUserApiKey()}" | jq .`,
+  response: '{"sessionId":"sess-mttrskn5","preset":"broadcast","presets":[{"id":"strict","name":"Strict / High Security","minDelayMs":20000,"maxDelayMs":60000,"maxPerDay":200,"kontakBaruPerHari":20,"jamKirim":{"mulai":8,"selesai":20},"replyRatio":true}],"jamKirim":{"jendela":{"mulai":7,"selesai":21},"jendelaPreset":{"mulai":7,"selesai":21},"sumberJendela":"preset","zona":"Asia/Jakarta","buka":false,"msSampaiBuka":8640000,"bypass":false,"pesanSatuanIkut":false,"batasPesanSatuanPerJam":20,"pesanSatuanLuarJam1Jam":0},"batasKirim":{"minDelayMs":15000,"maxDelayMs":45000,"maxPerMinute":3,"maxPerHour":120,"maxPerDay":800,"terpakai":{"jam":0,"hari":0}},"kontakBaru":{"enabled":true,"maxPerHari":200,"maxPerJam":30,"kuotaHari":100,"kuotaJam":15,"terpakaiHari":0,"terpakaiJam":0,"batasTanpaOptIn":{"maxPerHari":80,"maxPerJam":15},"dihentikanSampai":null,"peringatan":null},"replyRatio":{"enabled":false,"minRatio":0,"minMessagesBeforeEnforce":999999,"cooldownHours":0,"kontakTertahan":0},"warmup":{"phase":"growing","day":8,"totalDays":14,"todaySent":0,"todayLimit":125},"numberProfile":"mature","izin":{"ubahPreset":true,"ubahCustom":false,"ubahJamKirim":true}}',
+ },
+ {
+  method: 'PATCH',
+  path: '/sessions/:id/antiban/settings',
+  desc: 'Ubah sebagian setelan anti-ban; minimal satu dari preset, config, jamKirim. preset strict/balanced/broadcast boleh untuk pemilik sesi; preset custom dan config (angka mentah, bentuk sama dengan PUT /antiban) khusus admin (403). jamKirim boleh untuk pemilik sesi: bypass, jendela {mulai 0-23, selesai 0-24} atau null = ikuti preset, pesanSatuanIkut (bawaan false), batasPesanSatuanPerJam (0-1000, bawaan 20). Jeda jam kirim yang sedang berlaku dinilai ulang setelah perubahan. Respons = bentuk GET settings + success.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X PATCH ${API_BASE}/sessions/sess-mttrskn5/antiban/settings \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"jamKirim":{"jendela":{"mulai":8,"selesai":20},"batasPesanSatuanPerJam":10}}' \\\n
+ | jq .jamKirim`,
+  body: '{\n"jamKirim": {\n "jendela": {"mulai": 8, "selesai": 20},\n "pesanSatuanIkut": false,\n "batasPesanSatuanPerJam": 10\n }\n}',
+  response: '{"jendela":{"mulai":8,"selesai":20},"jendelaPreset":{"mulai":7,"selesai":21},"sumberJendela":"sesi","zona":"Asia/Jakarta","buka":true,"msSampaiBuka":0,"bypass":false,"pesanSatuanIkut":false,"batasPesanSatuanPerJam":10,"pesanSatuanLuarJam1Jam":0}',
+ },
+ {
+  method: 'PUT',
+  path: '/sessions/:id/antiban/jam-kirim-bypass',
+  desc: 'Abaikan jam kirim blast untuk satu sesi (enabled=true) atau berlakukan lagi (false). Saat dinyalakan, jeda otomatis karena jam kirim langsung dilepas; jeda manual dan guard lain (kuota, kontak baru, warm-up, risiko) tetap berlaku. Disimpan per sesi dan tidak ikut berubah saat preset diganti. Boleh untuk pemilik sesi. Sama dengan PATCH /antiban/settings {"jamKirim":{"bypass":true}}.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X PUT ${API_BASE}/sessions/sess-mttrskn5/antiban/jam-kirim-bypass \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"enabled":true}' \\\n
+ | jq .antiBan.jamKirim`,
+  body: '{\n"enabled": true\n}',
+  response: '{"jendela": {"mulai": 7,"selesai": 21},"zona":"Asia/Jakarta","msSampaiBuka": 10440000,"bypass": true}',
  },
  {
   method: 'GET',
@@ -1373,12 +1407,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/messages/:sessionId',
-  desc: 'Riwayat pesan dengan paginasi dan filter (limit maks. 200, offset, status, batchId, phones). Gunakan nilai all atau auto pada sessionId untuk menggabungkan seluruh sesi. mediaBase64 tidak pernah dikirim di daftar (diganti hasMedia). fields=lite hanya mengirim field tabel antrean dan memotong teks/caption ke 200 karakter.',
+  desc: 'Riwayat pesan dengan paginasi dan filter (limit maks. 200, offset, status, batchId, phones). Gunakan nilai all atau auto pada sessionId untuk menggabungkan seluruh sesi. mediaBase64 tidak pernah dikirim di daftar (diganti hasMedia). fields=lite hanya mengirim field tabel antrean dan memotong teks/caption ke 200 karakter. pacingSince = awal jeda yang sedang berjalan (epoch ms); sisa jeda = pacingSince + jitterDelayMs - serverNow. serverNow (epoch ms) ikut dikirim supaya klien bisa menyelaraskan hitung mundur dengan jam server.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET"${API_BASE}/messages/all?limit=50&status=delivered&batchId=batch_789&fields=lite" \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"messages": [{"id":"msg_abc123","to":"6281234567890","status":"delivered","mode":"text","text":"Halo","hasMedia": false}],"total": 1}',
+  response: '{"messages": [{"id":"msg_abc123","to":"6281234567890","status":"delivered","mode":"text","text":"Halo","hasMedia": false}],"total": 1,"serverNow": 1796160000000}',
  },
  ],
 },

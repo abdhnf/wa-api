@@ -110,6 +110,10 @@ ensureColumn('messages', 'batch_id', 'TEXT');
 ensureColumn('sessions', 'antiban_state', 'TEXT');
 ensureColumn('sessions', 'antiban_preset', "TEXT DEFAULT 'balanced'");
 ensureColumn('sessions', 'antiban_config', 'TEXT');
+// Setelan jam kirim per sesi (JSON, lihat SetelanJamKirim di db/kesehatan.ts).
+// Kolom sendiri, bukan bagian antiban_config, supaya tidak ikut terhapus saat
+// preset diganti.
+ensureColumn('sessions', 'jam_kirim_setelan', 'TEXT');
 ensureColumn('sessions', 'number_profile', "TEXT DEFAULT 'mature'");
 ensureColumn('users', 'google_id', 'TEXT');
 ensureColumn('users', 'auth_provider', "TEXT DEFAULT 'local'");

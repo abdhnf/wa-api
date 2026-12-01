@@ -68,7 +68,9 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
     // mediaBase64 tidak pernah dikirim di daftar (diganti `hasMedia`);
     // `fields=lite` memangkas lagi ke field tabel antrean.
     const lite = query.fields === 'lite';
-    return { messages: result.messages.map((m) => pesanUntukDaftar(m, lite)), total: result.total };
+    // `serverNow` dipakai klien untuk hitung mundur pacing tanpa terpengaruh
+    // selisih jam browser dengan server.
+    return { messages: result.messages.map((m) => pesanUntukDaftar(m, lite)), total: result.total, serverNow: Date.now() };
   });
 
   // ============ Settings (Admin Only) ============

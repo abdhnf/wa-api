@@ -12,7 +12,7 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut } from './db.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim } from './db.js';
 import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, type AntiBanPreset, type AntiBanState } from './antiban.js';
 import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
@@ -50,6 +50,12 @@ export class SessionManager {
   private priorityQueues = new Map<string, OutboundMessage[]>();
   private normalQueues = new Map<string, OutboundMessage[]>();
   private pausedSessions = new Map<string, PersistedPauseEntry>();
+  /**
+   * Pesan satuan (tanpa batchId) yang lolos di luar jam kirim, per sesi:
+   * id pesan -> waktu lolos. Dipakai untuk batas per jam. Sengaja hanya di
+   * memori: restart paling buruk memberi satu jam kuota baru.
+   */
+  private pesanSatuanLuarJam = new Map<string, Map<string, number>>();
   private pausedBatches = new Map<string, PersistedPauseEntry>();
   private lastServedBatchPerSession = new Map<string, string>();
   /** Timer auto-resume per sesi: antrean yang dijeda otomatis dibuka lagi saat blokir lewat. */
@@ -623,6 +629,7 @@ export class SessionManager {
         // Entri lama belum punya `sumber`. `semua` hanya pernah diset operator;
         // selain itu dianggap guard supaya klien tidak menawarkan membukanya.
         sumber: v.sumber ?? (v.semua ? 'manual' : 'guard'),
+        hanyaBatch: v.hanyaBatch,
       });
       restored++;
 
@@ -724,7 +731,7 @@ export class SessionManager {
   pauseQueue(
     sessionId: string,
     reason = 'Dijeda oleh pengguna',
-    opsi: { manual?: boolean; semua?: boolean } = {},
+    opsi: { manual?: boolean; semua?: boolean; hanyaBatch?: boolean } = {},
   ): { success: boolean; status: QueueSessionStatus } {
     if (opsi.manual) this.batalkanAutoResume(sessionId);
     this.pausedSessions.set(sessionId, {
@@ -732,6 +739,8 @@ export class SessionManager {
       reason,
       semua: opsi.semua || undefined,
       sumber: opsi.manual ? 'manual' : 'guard',
+      // Jeda jam kirim hanya menahan blast; jeda manual selalu menahan semua.
+      hanyaBatch: (!opsi.manual && !opsi.semua && opsi.hanyaBatch) || undefined,
     });
     this.persistQueuePauseState();
     console.log(`[session:${sessionId}] ⏸️ ${opsi.semua ? 'Seluruh antrean' : 'Antrean blast'} di-pause: ${reason}`);
@@ -819,6 +828,7 @@ export class SessionManager {
       pauseReason: pauseInfo?.reason,
       pauseAll: Boolean(pauseInfo?.isPaused && pauseInfo.semua),
       pauseSource: pauseInfo?.isPaused ? (pauseInfo.sumber ?? 'guard') : null,
+      pauseBatchOnly: Boolean(pauseInfo?.isPaused && pauseInfo.hanyaBatch),
       pendingCount,
       priorityPendingCount,
       vipPendingCount: priorityPendingCount,
@@ -1322,11 +1332,7 @@ export class SessionManager {
           config: ab.kontakBaru.getConfig(),
           batasTanpaOptIn: ab.batasTanpaOptIn ?? null,
         },
-        jamKirim: {
-          jendela: ab.rateLimiter.getConfig().jamKirim ?? null,
-          zona: ZONA_JAM_KIRIM,
-          msSampaiBuka: msSampaiJamKirim(ab.rateLimiter.getConfig().jamKirim),
-        },
+        jamKirim: this.statusJamKirim(sessionId),
         healthDiakuiSampai: this.healthDiakui(sessionId) ? this.healthDiakuiSampai.get(sessionId) : null,
         // Health monitor: skor risiko ban, alasan, dan rekomendasi tindakan.
         health: this.getHealth(sessionId).getStatus(),
@@ -1412,6 +1418,141 @@ export class SessionManager {
     return this.getAntiBanStatus(sessionId);
   }
 
+  /** Jendela jam kirim yang berlaku: setelan sesi bila ada, kalau tidak dari preset. */
+  private jamKirimEfektif(sessionId: string) {
+    const setelan = getJamKirimSetelan(sessionId);
+    const jendelaPreset = this.getAntiBan(sessionId).rateLimiter.getConfig().jamKirim ?? null;
+    const jendela = setelan.jendela ?? jendelaPreset;
+    return { setelan, jendela, jendelaPreset, sumberJendela: setelan.jendela ? 'sesi' as const : 'preset' as const };
+  }
+
+  /** Jumlah pesan satuan yang lolos di luar jam kirim dalam 1 jam terakhir. */
+  private hitungPesanSatuanLuarJam(sessionId: string, now = Date.now()): { jumlah: number; tertua: number | null } {
+    const peta = this.pesanSatuanLuarJam.get(sessionId);
+    if (!peta) return { jumlah: 0, tertua: null };
+    let tertua: number | null = null;
+    for (const [id, pada] of peta) {
+      if (now - pada >= 3_600_000) peta.delete(id);
+      else if (tertua === null || pada < tertua) tertua = pada;
+    }
+    return { jumlah: peta.size, tertua };
+  }
+
+  /** Status jam kirim untuk panel dan dashboard. */
+  statusJamKirim(sessionId: string) {
+    const ef = this.jamKirimEfektif(sessionId);
+    const msSampaiBuka = msSampaiJamKirim(ef.jendela);
+    return {
+      jendela: ef.jendela,
+      jendelaPreset: ef.jendelaPreset,
+      sumberJendela: ef.sumberJendela,
+      zona: ZONA_JAM_KIRIM,
+      buka: msSampaiBuka === 0,
+      msSampaiBuka,
+      bypass: ef.setelan.bypass,
+      pesanSatuanIkut: ef.setelan.pesanSatuanIkut,
+      batasPesanSatuanPerJam: ef.setelan.batasPesanSatuanPerJam,
+      pesanSatuanLuarJam1Jam: this.hitungPesanSatuanLuarJam(sessionId).jumlah,
+    };
+  }
+
+  /**
+   * Ubah sebagian setelan jam kirim sesi.
+   *
+   * Bila antrean sedang dijeda guard KARENA jam kirim, jeda itu dilepas supaya
+   * setelan baru langsung berlaku; guard menilai ulang dan menjeda lagi kalau
+   * masih perlu. Jeda manual dan jeda guard lain tidak disentuh.
+   */
+  setJamKirimSetelan(sessionId: string, ubah: Partial<SetelanJamKirim>) {
+    const baru: SetelanJamKirim = { ...getJamKirimSetelan(sessionId), ...ubah };
+    simpanJamKirimSetelan(sessionId, baru);
+    const jeda = this.pausedSessions.get(sessionId);
+    if (jeda?.isPaused && jeda.sumber !== 'manual' && !jeda.semua && /jam kirim/i.test(jeda.reason ?? '')) {
+      console.log(`[session:${sessionId}] Setelan jam kirim berubah, jeda jam kirim dilepas untuk dinilai ulang.`);
+      this.resumeQueue(sessionId);
+    }
+    return this.statusJamKirim(sessionId);
+  }
+
+  /** Nyalakan/matikan bypass jam kirim blast untuk satu sesi. */
+  setJamKirimBypass(sessionId: string, aktif: boolean) {
+    this.setJamKirimSetelan(sessionId, { bypass: aktif });
+    return this.getAntiBanStatus(sessionId);
+  }
+
+  /**
+   * Ringkasan setelan anti-ban yang bisa diubah, untuk klien seperti
+   * wa-broadcast-dashboard. Lebih ringkas dari getAntiBanStatus(): hanya
+   * nilai setelan, pemakaian kuota saat ini, dan apa yang boleh diubah.
+   */
+  getAntiBanSettings(sessionId: string, opsi: { isAdmin: boolean }) {
+    const status = this.getAntiBanStatus(sessionId);
+    if (!status) return null;
+    const rl = status.currentConfig.rateLimiter;
+    const rr = status.currentConfig.replyRatio;
+    const kb = status.kontakBaru;
+    return {
+      sessionId,
+      preset: status.preset,
+      presets: Object.values(ANTIBAN_PRESETS).map((p) => ({
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        minDelayMs: p.rateLimiter.minDelayMs ?? null,
+        maxDelayMs: p.rateLimiter.maxDelayMs ?? null,
+        maxPerMinute: p.rateLimiter.maxPerMinute ?? null,
+        maxPerHour: p.rateLimiter.maxPerHour ?? null,
+        maxPerDay: p.rateLimiter.maxPerDay ?? null,
+        kontakBaruPerHari: p.kontakBaru.maxPerHari ?? null,
+        kontakBaruPerJam: p.kontakBaru.maxPerJam ?? null,
+        kontakBaruTanpaOptIn: p.kontakBaruTanpaOptIn ?? null,
+        jamKirim: p.rateLimiter.jamKirim ?? null,
+        replyRatio: p.replyRatio.enabled !== false,
+      })),
+      jamKirim: status.jamKirim,
+      batasKirim: {
+        minDelayMs: rl.minDelayMs,
+        maxDelayMs: rl.maxDelayMs,
+        maxPerMinute: rl.maxPerMinute,
+        maxPerHour: rl.maxPerHour,
+        maxPerDay: rl.maxPerDay,
+        terpakai: { jam: status.rateLimiter.lastHour, hari: status.rateLimiter.lastDay },
+      },
+      kontakBaru: {
+        enabled: kb.enabled,
+        maxPerHari: kb.config.maxPerHari,
+        maxPerJam: kb.config.maxPerJam,
+        kuotaHari: kb.anggaranHari,
+        kuotaJam: kb.anggaranJam,
+        terpakaiHari: kb.terpakaiHari,
+        terpakaiJam: kb.terpakaiJam,
+        batasTanpaOptIn: kb.batasTanpaOptIn,
+        dihentikanSampai: kb.blokirStopSampai,
+        peringatan: kb.faktor?.peringatan ?? null,
+      },
+      replyRatio: {
+        enabled: rr.enabled !== false,
+        minRatio: rr.minRatio,
+        minMessagesBeforeEnforce: rr.minMessagesBeforeEnforce,
+        cooldownHours: rr.cooldownHoursOnViolation,
+        kontakTertahan: status.replyRatio.contactsOnCooldown ?? 0,
+      },
+      warmup: {
+        phase: status.warmup.phase,
+        day: status.warmup.day,
+        totalDays: status.warmup.totalDays,
+        todaySent: status.warmup.todaySent,
+        todayLimit: status.warmup.todayLimit,
+      },
+      numberProfile: status.numberProfile,
+      izin: {
+        ubahPreset: true,
+        ubahCustom: opsi.isAdmin,
+        ubahJamKirim: true,
+      },
+    };
+  }
+
   resetReplyRatioCooldown(sessionId: string, jid?: string) {
     const ab = this.getAntiBan(sessionId);
     ab.replyRatio.resetCooldown(jid);
@@ -1490,8 +1631,10 @@ export class SessionManager {
             break; // Kedua antrean kosong, selesai!
           }
 
-          // Cek apakah antrean normal sedang di-pause per sesi
-          if (pauseInfo?.isPaused) {
+          // Cek apakah antrean normal sedang di-pause per sesi. Jeda khusus
+          // blast (jam kirim) tidak menahan pesan satuan.
+          const hanyaBatchDitahan = Boolean(pauseInfo?.isPaused && pauseInfo.hanyaBatch);
+          if (pauseInfo?.isPaused && !hanyaBatchDitahan) {
             console.log(`[session:${sessionId}] ⏸️ Antrean blast sedang dijeda (${pauseInfo.reason}). Menunggu resume.`);
             break; // Keluar loop, pesan tetap tersimpan di normalQueue
           }
@@ -1501,11 +1644,15 @@ export class SessionManager {
           const candidateIndices: number[] = [];
           for (let i = 0; i < normalQueue.length; i++) {
             const bId = normalQueue[i].batchId;
-            if (!this.isBatchDijeda(bId)) {
+            if (!this.isBatchDijeda(bId) && !(hanyaBatchDitahan && bId)) {
               candidateIndices.push(i);
             }
           }
 
+          if (candidateIndices.length === 0 && hanyaBatchDitahan) {
+            console.log(`[session:${sessionId}] ⏸️ Antrean blast dijeda (${pauseInfo!.reason}); tidak ada pesan satuan yang menunggu.`);
+            break;
+          }
           if (candidateIndices.length === 0) {
             // Semua pesan yang tersisa di antrean normal saat ini sedang dalam batch yang di-pause!
             console.log(`[session:${sessionId}] ⏸️ Seluruh pesan tersisa di antrean (${normalQueue.length}) berasal dari batch yang sedang dijeda. Menunggu resume batch.`);
@@ -1561,7 +1708,7 @@ export class SessionManager {
         // resolveSession(), yang pada instalasi satu sesi cuma mencatat 'allow',
         // sehingga kuota warm-up tidak pernah menahan apa pun.
         if (!isHighPriority) {
-          let blocked: { reason: string; retryInMs: number | null } | null = null;
+          let blocked: { reason: string; retryInMs: number | null; hanyaBatch?: boolean } | null = null;
 
           // Setiap guard di bawah dicatat hasilnya lewat evaluateGuard(), termasuk
           // yang MELOLOSKAN. Guard yang menahan sudah punya console.warn, tapi yang
@@ -1599,13 +1746,45 @@ export class SessionManager {
 
           // 4c. Jam kirim. Jitter 0-20 menit supaya antrean tidak serentak
           // keluar tepat saat jendela dibuka.
+          //
+          // Yang dilewatkan di luar jam kirim (guard lain tetap berlaku):
+          // - semua pesan bila bypass sesi menyala;
+          // - Start satuan dari operator (keputusan sadar);
+          // - pesan satuan (tanpa batchId), maks. N per jam, kecuali sesi
+          //   memilih pesan satuan ikut jam kirim. Batas ini mencegah blast
+          //   dipecah menjadi kiriman satuan di malam hari.
           if (!blocked) {
-            const jendela = ab.rateLimiter.getConfig().jamKirim;
+            const { jendela, setelan } = this.jamKirimEfektif(sessionId);
             const tunggu = msSampaiJamKirim(jendela);
             if (tunggu > 0 && jendela) {
-              const alasan = `Di luar jam kirim blast (${jendela.mulai}.00-${jendela.selesai}.00)`;
-              catatBlok('jamKirim', alasan, { msSampaiBuka: tunggu });
-              blocked = { reason: `🌙 ${alasan}`, retryInMs: tunggu + Math.floor(Math.random() * 20 * 60_000) };
+              const teksJendela = `${jendela.mulai}.00-${jendela.selesai}.00`;
+              const lolos = (reason: string, metrics: Record<string, unknown>) =>
+                recordGuardDecision({ ...decisionBase, guard: 'jamKirim', decision: 'allow', reason, metrics: { msSampaiBuka: tunggu, ...metrics }, threshold: null });
+              const satuan = !msg.batchId;
+              const hitung = satuan ? this.hitungPesanSatuanLuarJam(sessionId) : { jumlah: 0, tertua: null };
+
+              if (setelan.bypass) {
+                lolos(`Di luar jam kirim (${teksJendela}), dilewati karena bypass jam kirim aktif`, { bypass: true });
+              } else if (dipaksa) {
+                lolos(`Di luar jam kirim (${teksJendela}), dilewati karena Start satuan dari operator`, { startSatuan: true });
+              } else if (satuan && !setelan.pesanSatuanIkut && hitung.jumlah < setelan.batasPesanSatuanPerJam) {
+                if (!this.pesanSatuanLuarJam.has(sessionId)) this.pesanSatuanLuarJam.set(sessionId, new Map());
+                this.pesanSatuanLuarJam.get(sessionId)!.set(msg.id, Date.now());
+                lolos(
+                  `Di luar jam kirim (${teksJendela}), pesan satuan ${hitung.jumlah + 1}/${setelan.batasPesanSatuanPerJam} per jam`,
+                  { pesanSatuan: true, jumlah1Jam: hitung.jumlah + 1, batas: setelan.batasPesanSatuanPerJam },
+                );
+              } else if (satuan && !setelan.pesanSatuanIkut) {
+                const alasan = `Di luar jam kirim (${teksJendela}): batas pesan satuan ${setelan.batasPesanSatuanPerJam}/jam tercapai`;
+                catatBlok('jamKirim', alasan, { msSampaiBuka: tunggu, pesanSatuan: true, jumlah1Jam: hitung.jumlah });
+                const pulih = hitung.tertua !== null ? hitung.tertua + 3_600_000 - Date.now() : 60_000;
+                blocked = { reason: `🌙 ${alasan}`, retryInMs: Math.min(tunggu, Math.max(5_000, pulih)) };
+              } else {
+                const alasan = `Di luar jam kirim blast (${teksJendela})`;
+                catatBlok('jamKirim', alasan, { msSampaiBuka: tunggu });
+                // Hanya blast yang ditahan; pesan satuan di belakangnya tetap jalan.
+                blocked = { reason: `🌙 ${alasan}`, retryInMs: tunggu + Math.floor(Math.random() * 20 * 60_000), hanyaBatch: Boolean(msg.batchId) };
+              }
             }
           }
 
@@ -1678,8 +1857,8 @@ export class SessionManager {
               guard: 'kontakBaru',
               decision: kb.allowed ? 'allow' : 'block',
               reason: kb.allowed
-                ? (kb.metrics.dikenal ? 'Kontak dikenal (pernah mengirim pesan)' : `Kontak baru dalam anggaran (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`)
-                : kb.reason ?? 'Anggaran kontak baru habis',
+                ? (kb.metrics.dikenal ? 'Kontak dikenal (pernah mengirim pesan)' : `Kontak baru masih dalam kuota (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`)
+                : kb.reason ?? 'Kuota kontak baru habis',
               metrics: { ...kb.metrics, optIn: Boolean(msg.optIn) },
               threshold: { maxPerHari: batas?.maxPerHari ?? kbCfg.maxPerHari, maxPerJam: batas?.maxPerJam ?? kbCfg.maxPerJam, minRasioBalasan: kbCfg.minRasioBalasan },
             });
@@ -1697,13 +1876,15 @@ export class SessionManager {
               console.warn(`[session:${sessionId}] ${blocked.reason} — start satuan pesan ${msg.id} ditahan guard, antrean tetap dijeda.`);
               break;
             }
-            console.warn(`[session:${sessionId}] ${blocked.reason} — pesan ditahan, antrean dijeda sementara.`);
-            this.pauseQueue(sessionId, blocked.reason);
+            console.warn(`[session:${sessionId}] ${blocked.reason} — pesan ditahan, antrean ${blocked.hanyaBatch ? 'blast' : ''} dijeda sementara.`);
+            this.pauseQueue(sessionId, blocked.reason, { hanyaBatch: blocked.hanyaBatch });
             if (blocked.retryInMs === null) {
               console.warn(`[session:${sessionId}] Jeda menunggu keputusan operator — tidak dijadwalkan auto-resume.`);
             } else {
               this.scheduleAutoResume(sessionId, blocked.retryInMs);
             }
+            // Jeda khusus blast: lanjut ke pesan satuan berikutnya.
+            if (blocked.hanyaBatch) continue;
             break;
           }
         }
@@ -1890,7 +2071,12 @@ export class SessionManager {
           continue;
         }
         const jedaSekarang = this.pausedSessions.get(sessionId);
-        const tertahanJedaSesi = Boolean(jedaSekarang?.isPaused && (!isHighPriority || jedaSekarang.semua));
+        const tertahanJedaSesi = Boolean(
+          jedaSekarang?.isPaused
+          && (!isHighPriority || jedaSekarang.semua)
+          // Jeda khusus blast tidak menahan pesan satuan.
+          && !(jedaSekarang.hanyaBatch && !msg.batchId),
+        );
         const tertahanJedaBatch = this.isBatchDijeda(msg.batchId);
         if ((tertahanJedaSesi || tertahanJedaBatch) && !this.dipaksaJalan.has(msg.id)) {
           kembalikanKeAntrean(msg.id);
@@ -1901,7 +2087,7 @@ export class SessionManager {
           } else {
             this.holdMessageAtFront(sessionId, msg);
           }
-          if (tertahanJedaSesi) {
+          if (tertahanJedaSesi && !jedaSekarang!.hanyaBatch) {
             console.log(`[session:${sessionId}] ⏸️ Antrean dijeda saat pesan ${msg.id} pacing — dikembalikan ke antrean.`);
             break;
           }

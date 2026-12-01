@@ -217,6 +217,8 @@ export interface MessageStatusBadgeProps {
    * penjelasan status. Tanpa ini badge tampil seperti sebelumnya.
    */
   statusTimes?: StatusTimes;
+  /** Kelas tambahan, mis. lebar minimum supaya badge sejajar di tabel. */
+  className?: string;
 }
 
 /**
@@ -266,6 +268,7 @@ export const MessageStatusBadge: React.FC<MessageStatusBadgeProps> = ({
   iconSize = 12,
   compact = false,
   statusTimes,
+  className,
 }) => {
   const style = MESSAGE_STATUS[status as MessageStatus];
   const label = style?.label ?? humanize(status);
@@ -282,7 +285,7 @@ export const MessageStatusBadge: React.FC<MessageStatusBadgeProps> = ({
 
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded border ${size} ${TONE_CLASS[tone]}`}
+      className={`inline-flex items-center gap-1 rounded border whitespace-nowrap ${size} ${TONE_CLASS[tone]} ${className ?? ''}`.trim()}
       title={tooltip}
     >
       <Icon size={iconSize} className={style?.pulse ? 'animate-pulse' : undefined} />

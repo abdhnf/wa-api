@@ -192,7 +192,7 @@ export class KontakBaruGuard {
       const tertua = Math.min(...terpakai.map((c) => c.pada));
       return {
         allowed: false,
-        reason: `Anggaran kontak baru harian habis (${terpakai.length}/${hari})`,
+        reason: `Kuota kontak baru harian habis (${terpakai.length}/${hari})`,
         retryInMs: tertua + MS.DAY - now,
         metrics,
       };
@@ -201,7 +201,7 @@ export class KontakBaruGuard {
       const tertua = Math.min(...terpakaiJam.map((c) => c.pada));
       return {
         allowed: false,
-        reason: `Anggaran kontak baru per jam habis (${terpakaiJam.length}/${jam})`,
+        reason: `Kuota kontak baru per jam habis (${terpakaiJam.length}/${jam})`,
         retryInMs: tertua + MS.HOUR - now,
         metrics,
       };

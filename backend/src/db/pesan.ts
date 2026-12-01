@@ -178,6 +178,9 @@ export function updateMessageStatus(
         const waktu = normalisasiWaktu(waktuKejadian) ?? Date.now();
         obj.statusTimes[status] = waktu;
       }
+      if (status === 'pacing' && jitterDelayMs !== undefined) {
+        obj.pacingSince = Date.now();
+      }
       if (jitterDelayMs !== undefined) {
         obj.jitterDelayMs = jitterDelayMs;
         db.prepare('UPDATE messages SET status = ?, jitter_delay_ms = ?, payload = ? WHERE id = ?').run(status, jitterDelayMs, JSON.stringify(obj), id);
@@ -474,6 +477,7 @@ export function pesanUntukDaftar(m: OutboundMessage, lite = false): Record<strin
     timestamp: m.timestamp,
     statusTimes: m.statusTimes,
     jitterDelayMs: m.jitterDelayMs,
+    pacingSince: m.pacingSince,
     text: potong(m.text),
     caption: potong(m.caption),
     name: m.name,

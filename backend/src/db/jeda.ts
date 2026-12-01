@@ -33,6 +33,11 @@ export interface PersistedPauseEntry {
    * manual supaya tidak membuka jeda pelindung nomor.
    */
   sumber?: 'manual' | 'guard';
+  /**
+   * true = jeda hanya menahan pesan ber-batchId (blast). Dipakai jeda jam
+   * kirim: pesan satuan di belakangnya tetap boleh jalan.
+   */
+  hanyaBatch?: boolean;
 }
 
 export interface PersistedPauseState {

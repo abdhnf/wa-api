@@ -31,6 +31,52 @@ export function saveSessionAntiBanSettings(sessionId: string, preset: string, co
   db.prepare('UPDATE sessions SET antiban_preset = ?, antiban_config = ? WHERE id = ?').run(preset, configJson, sessionId);
 }
 
+/**
+ * Setelan jam kirim per sesi, di atas jendela bawaan preset.
+ *
+ * - `bypass`: blast tetap dikirim di luar jam kirim.
+ * - `jendela`: jam kirim khusus sesi ini; null = ikuti preset.
+ * - `pesanSatuanIkut`: pesan tanpa batchId ikut ditahan jam kirim. Bawaannya
+ *   tidak: OTP/notifikasi/balasan satu per satu wajar dikirim kapan saja.
+ * - `batasPesanSatuanPerJam`: batas pesan satuan di luar jam kirim, supaya
+ *   blast tidak bisa dipecah menjadi kiriman satuan di malam hari.
+ */
+export interface SetelanJamKirim {
+  bypass: boolean;
+  jendela: { mulai: number; selesai: number } | null;
+  pesanSatuanIkut: boolean;
+  batasPesanSatuanPerJam: number;
+}
+
+export const SETELAN_JAM_KIRIM_BAWAAN: SetelanJamKirim = {
+  bypass: false,
+  jendela: null,
+  pesanSatuanIkut: false,
+  batasPesanSatuanPerJam: 20,
+};
+
+const jamValid = (v: unknown, maks: number): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= maks;
+
+export function getJamKirimSetelan(sessionId: string): SetelanJamKirim {
+  const row = db.prepare('SELECT jam_kirim_setelan FROM sessions WHERE id = ?').get(sessionId) as any;
+  let raw: any = {};
+  if (row?.jam_kirim_setelan) {
+    try { raw = JSON.parse(row.jam_kirim_setelan) ?? {}; } catch { raw = {}; }
+  }
+  const b = SETELAN_JAM_KIRIM_BAWAAN;
+  const j = raw.jendela;
+  return {
+    bypass: typeof raw.bypass === 'boolean' ? raw.bypass : b.bypass,
+    jendela: j && jamValid(j.mulai, 23) && jamValid(j.selesai, 24) ? { mulai: j.mulai, selesai: j.selesai } : null,
+    pesanSatuanIkut: typeof raw.pesanSatuanIkut === 'boolean' ? raw.pesanSatuanIkut : b.pesanSatuanIkut,
+    batasPesanSatuanPerJam: jamValid(raw.batasPesanSatuanPerJam, 1000) ? raw.batasPesanSatuanPerJam : b.batasPesanSatuanPerJam,
+  };
+}
+
+export function simpanJamKirimSetelan(sessionId: string, setelan: SetelanJamKirim): void {
+  db.prepare('UPDATE sessions SET jam_kirim_setelan = ? WHERE id = ?').run(JSON.stringify(setelan), sessionId);
+}
+
 export function deleteSession(id: string): void {
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
 }
