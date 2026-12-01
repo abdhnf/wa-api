@@ -89,6 +89,9 @@ export const sendBulkSchema = z.object({
   sessionId: z.string().min(1),
   batchId: z.string().regex(/^[A-Za-z0-9_-]{3,64}$/, 'batchId hanya boleh huruf, angka, tanda hubung, dan garis bawah (3-64 karakter)').optional(),
   priority: z.enum(['high', 'normal']).optional(),
+  // Daftar penerima sudah memberi izin. Tanpa ini preset broadcast memakai
+  // anggaran kontak baru yang lebih kecil (lihat antiban/02-preset.ts).
+  optIn: z.boolean().optional(),
   // Mode uji: validasi kontrak + kuota TANPA memasukkan pesan ke antrean.
   // Dipakai oleh uji otomatis supaya tidak ada pesan nyata yang terkirim
   // ke WhatsApp (enqueue = kirim; tidak ada undo setelah worker mengambilnya).

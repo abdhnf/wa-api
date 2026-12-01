@@ -332,7 +332,9 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const tolak = tolakSesi(req.apiKeyUser, id);
     if (tolak) return reply.code(tolak.code).send(tolak.body);
-    const res = manager.resumeQueue(id);
+    // manual: operator yang melanjutkan saat risiko critical dianggap sudah
+    // meninjau risikonya (lihat SessionManager.resumeQueue).
+    const res = manager.resumeQueue(id, { manual: true });
     return reply.send(res);
   });
 

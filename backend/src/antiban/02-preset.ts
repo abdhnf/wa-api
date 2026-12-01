@@ -1,28 +1,34 @@
 import type { AntiBanConfig } from './01-tipe.js';
 import type { ReplyRatioConfig } from './10-reply-ratio.js';
 import type { ContactGraphConfig } from './11-contact-graph.js';
+import type { KontakBaruConfig } from './12-kontak-baru.js';
 
 export const DEFAULT_ANTIBAN_CONFIG: AntiBanConfig = {
-  minDelayMs: 1500,
-  maxDelayMs: 5000,
-  maxPerMinute: 8,
-  maxPerHour: 200,
-  maxPerDay: 1500,
+  // Nilai di bawah dikalibrasi ulang (docs/rancangan-penguatan-antiban.md §4).
+  // Jeda lama 1,5-5 detik memberi >700 pesan/jam secara teori; referensi
+  // komunitas (WAHA) menyarankan 30-60 detik untuk klien tidak resmi.
+  minDelayMs: 10_000,
+  maxDelayMs: 30_000,
+  maxPerMinute: 4,
+  maxPerHour: 120,
+  maxPerDay: 600,
   newChatDelayMs: 3000,
-  maxIdenticalMessages: 3,
-  burstAllowance: 3,
+  maxIdenticalMessages: 2,
+  // Burst = beberapa pesan pertama dikirim dengan setengah jeda: pola ledakan
+  // yang justru disebut whitepaper WhatsApp sebagai sinyal otomasi.
+  burstAllowance: 0,
   distraction: true,
-  // Contact graph default: NONAKTIF. Mengaktifkannya memblokir pesan pertama ke
-  // setiap kontak baru selama handshakeMinDelayMs — mematikan blast. Hanya boleh
-  // dinyalakan untuk sesi chat interaktif, bukan sesi blast.
+  // Contact graph default: NONAKTIF dan tidak lagi dipakai di jalur kirim.
+  // Perannya digantikan anggaran kontak baru (antiban/12-kontak-baru.ts).
   contactGraph: { enabled: false },
-  warmupDays: 7,
+  warmupDays: 14,
   day1Limit: 20,
-  growthFactor: 1.8,
+  growthFactor: 1.3,
   inactivityThresholdHours: 72,
   resumeBufferMs: 10_000,
   typingWPM: 45,
   typingWPMStdDev: 15,
+  jamKirim: { mulai: 7, selesai: 21 },
 };
 
 export interface AntiBanPreset {
@@ -33,20 +39,30 @@ export interface AntiBanPreset {
   replyRatio: Partial<ReplyRatioConfig>;
   /** Konfigurasi contact graph per preset. Wajib dideklarasikan eksplisit. */
   contactGraph?: Partial<ContactGraphConfig>;
+  /** Anggaran kontak baru (penerima yang belum pernah mengirim pesan ke kita). */
+  kontakBaru: Partial<KontakBaruConfig>;
+  /**
+   * Batas kontak baru untuk batch yang TIDAK ditandai opt-in. Hanya dipakai
+   * preset yang batas utamanya mengandaikan penerima sudah memberi izin.
+   */
+  kontakBaruTanpaOptIn?: { maxPerHari: number; maxPerJam: number };
 }
 
 export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
   strict: {
     id: 'strict',
     name: 'Strict / High Security',
-    description: 'Keamanan maksimum untuk nomor baru atau akun pribadi penting. Delay panjang, kuota ketat, Reply Ratio 10%.',
+    description: 'Nomor baru atau nomor penting. Jeda 20-60 detik, 200 pesan & 20 kontak baru per hari, kirim 08.00-20.00.',
     rateLimiter: {
-      minDelayMs: 3000,
-      maxDelayMs: 8000,
-      maxPerMinute: 5,
-      maxPerHour: 100,
+      minDelayMs: 20_000,
+      maxDelayMs: 60_000,
+      maxPerMinute: 2,
+      maxPerHour: 40,
+      maxPerDay: 200,
       maxIdenticalMessages: 2,
+      burstAllowance: 0,
       distraction: false,
+      jamKirim: { mulai: 8, selesai: 20 },
     },
     replyRatio: {
       enabled: true,
@@ -54,20 +70,23 @@ export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
       minMessagesBeforeEnforce: 5,
       cooldownHoursOnViolation: 24,
     },
-    // Nomor penting / pribadi: wajib handshake ke kontak baru.
-    contactGraph: { enabled: true, handshakeMinDelayMs: 3_600_000, maxStrangerMessagesPerDay: 5 },
+    contactGraph: { enabled: false },
+    kontakBaru: { enabled: true, maxPerHari: 20, maxPerJam: 5, minRasioBalasan: 0.2, rasioMenahan: true, ambangBlokir: 3 },
   },
   balanced: {
     id: 'balanced',
     name: 'Balanced / Standard',
-    description: 'Profil standar operasional CRM interaktif. Delay manusiawi 1.5 - 5s, Reply Ratio aktif 10%.',
+    description: 'CRM interaktif. Jeda 10-30 detik, 600 pesan & 80 kontak baru per hari, kirim 07.00-21.00.',
     rateLimiter: {
-      minDelayMs: 1500,
-      maxDelayMs: 5000,
-      maxPerMinute: 8,
-      maxPerHour: 200,
-      maxIdenticalMessages: 3,
+      minDelayMs: 10_000,
+      maxDelayMs: 30_000,
+      maxPerMinute: 4,
+      maxPerHour: 120,
+      maxPerDay: 600,
+      maxIdenticalMessages: 2,
+      burstAllowance: 0,
       distraction: true,
+      jamKirim: { mulai: 7, selesai: 21 },
     },
     replyRatio: {
       enabled: true,
@@ -75,23 +94,23 @@ export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
       minMessagesBeforeEnforce: 5,
       cooldownHoursOnViolation: 24,
     },
-    // SENGAJA NONAKTIF. Ketiga sesi produksi berjalan pada preset ini; menyalakan
-    // contactGraph di sini akan langsung memblokir blast ke kontak baru begitu
-    // di-deploy, tanpa peringatan. Nilai handshake 5 menit disiapkan agar tinggal
-    // diaktifkan setelah ada keputusan eksplisit + uji blast kecil.
-    contactGraph: { enabled: false, handshakeMinDelayMs: 300_000, maxStrangerMessagesPerDay: 50 },
+    contactGraph: { enabled: false },
+    kontakBaru: { enabled: true, maxPerHari: 80, maxPerJam: 15, minRasioBalasan: 0.1, rasioMenahan: true, ambangBlokir: 5 },
   },
   broadcast: {
     id: 'broadcast',
     name: 'Broadcast / Notification',
-    description: 'Khusus blast pengumuman & notifikasi satu arah. Reply Ratio dinonaktifkan agar tidak terkena cooldown, delay 2 - 5s.',
+    description: 'Pengumuman ke daftar opt-in. Jeda 15-45 detik, 800 pesan & 200 kontak baru per hari (80 bila batch tidak opt-in), kirim 07.00-21.00.',
     rateLimiter: {
-      minDelayMs: 2000,
-      maxDelayMs: 5000,
-      maxPerMinute: 10,
-      maxPerHour: 300,
-      maxIdenticalMessages: 10,
+      minDelayMs: 15_000,
+      maxDelayMs: 45_000,
+      maxPerMinute: 3,
+      maxPerHour: 120,
+      maxPerDay: 800,
+      maxIdenticalMessages: 2,
+      burstAllowance: 0,
       distraction: false,
+      jamKirim: { mulai: 7, selesai: 21 },
     },
     replyRatio: {
       enabled: false,
@@ -99,7 +118,9 @@ export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
       minMessagesBeforeEnforce: 999999,
       cooldownHoursOnViolation: 0,
     },
-    // Blast memang mengirim ke kontak baru — handshake akan memacetkannya total.
     contactGraph: { enabled: false },
+    // Pengumuman satu arah wajar jarang dibalas: rasio rendah hanya diperingatkan.
+    kontakBaru: { enabled: true, maxPerHari: 200, maxPerJam: 30, minRasioBalasan: 0.05, rasioMenahan: false, ambangBlokir: 5 },
+    kontakBaruTanpaOptIn: { maxPerHari: 80, maxPerJam: 15 },
   },
 };

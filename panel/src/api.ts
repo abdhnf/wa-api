@@ -300,7 +300,10 @@ export async function apiSendLocation(payload: {
   });
 }
 
-export async function apiSendBulk(payload: { sessionId: string; recipients: string[]; text: string; priority?: 'high' | 'normal' }) {
+/// Blast selalu masuk antrean normal (backend mengabaikan priority 'high' untuk
+/// bulk). `optIn: true` = penerima sudah memberi izin; preset broadcast memberi
+/// anggaran kontak baru penuh hanya untuk batch opt-in.
+export async function apiSendBulk(payload: { sessionId: string; recipients: string[]; text: string; priority?: 'high' | 'normal'; optIn?: boolean }) {
   return request('/messages/send-bulk', {
     method: 'POST',
     body: JSON.stringify(payload),

@@ -38,6 +38,26 @@ export class WarmUp {
     return Math.round(this.cfg.day1Limit * Math.pow(this.cfg.growthFactor, day));
   }
 
+  /**
+   * Porsi anggaran kontak baru menurut umur nomor, 0..1.
+   * Hari 1-2 hanya untuk kontak dikenal (0), lalu naik linier sampai penuh di
+   * akhir warm-up. Nomor yang lulus warm-up mendapat 1.
+   */
+  faktorKontakBaru(): number {
+    this.checkInactivity();
+    if (this.graduated) return 1;
+    const day = this.getCurrentDay();
+    if (day < 2) return 0;
+    const sisaHari = Math.max(1, this.cfg.warmupDays - 2);
+    return Math.min(1, (day - 1) / sisaHari);
+  }
+
+  /** Sisa ms sampai hari warm-up berikutnya (kuota harian bertambah). */
+  msKeHariBerikut(): number {
+    const day = this.getCurrentDay();
+    return Math.max(60_000, this.startedAt + (day + 1) * MS.DAY - Date.now());
+  }
+
   canSend(): boolean {
     this.checkInactivity();
     if (this.graduated) return true;
@@ -54,6 +74,9 @@ export class WarmUp {
   }
 
   getStatus() {
+    // Evaluasi ketidakaktifan dulu, supaya status yang tampil sama dengan yang
+    // dipakai guard (faktorKontakBaru/canSend juga memanggilnya).
+    this.checkInactivity();
     const day = this.getCurrentDay();
     const todaySent = this.dailyCounts[day] || 0;
     const limit = this.getDailyLimit();
@@ -70,7 +93,10 @@ export class WarmUp {
   private checkInactivity(): void {
     const hoursSinceActive = (Date.now() - this.lastActiveAt) / 3_600_000;
     if (hoursSinceActive > this.cfg.inactivityThresholdHours && this.graduated) {
-      this.startedAt = Date.now();
+      // Warm-up ulang mulai dari pertengahan, bukan dari nol: nomor lama yang
+      // libur panjang tidak perlu diperlakukan seperti nomor baru.
+      const mulaiDariHari = Math.floor(this.cfg.warmupDays / 2);
+      this.startedAt = Date.now() - mulaiDariHari * MS.DAY;
       this.lastActiveAt = Date.now();
       this.dailyCounts = [];
       this.graduated = false;

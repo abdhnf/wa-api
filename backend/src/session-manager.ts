@@ -12,8 +12,9 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean } from './db.js';
-import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, ANTIBAN_PRESETS, type AntiBanPreset, type AntiBanState } from './antiban.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut } from './db.js';
+import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, type AntiBanPreset, type AntiBanState } from './antiban.js';
+import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
 import { HealthMonitor } from './health.js';
 import { recordGuardDecision, evaluateGuard, hashRecipient, getSessionAntiBanPreset } from './antiban-decision-log.js';
@@ -57,7 +58,18 @@ export class SessionManager {
     recovery: BanRecoveryOrchestrator;
     replyRatio: ReplyRatioGuard;
     contactGraph: ContactGraphWarmer;
+    kontakBaru: KontakBaruGuard;
+    /** Batas kontak baru untuk pesan tanpa opt-in (preset broadcast). */
+    batasTanpaOptIn?: { maxPerHari: number; maxPerJam: number };
   }>();
+  /**
+   * Batas waktu operator "menerima risiko" setelah melanjutkan antrean manual
+   * saat skor risiko critical. Tanpa ini, antrean yang dilanjutkan langsung
+   * dijeda lagi oleh guard yang sama dan tidak ada cara meneruskannya.
+   */
+  private healthDiakuiSampai = new Map<string, number>();
+  /** Timer presence offline per sesi (lihat tandaiAktif). */
+  private onlineTimers = new Map<string, NodeJS.Timeout>();
 
   /**
    * LID resolver — satu instance GLOBAL, bukan per session.
@@ -255,6 +267,13 @@ export class SessionManager {
       replyRatioConfig = { ...replyRatioConfig, ...sessionSettings.config.replyRatio };
     }
 
+    let kontakBaruConfig = { ...DEFAULT_KONTAK_BARU_CONFIG, ...(activePreset?.kontakBaru || {}) };
+    if (sessionSettings.config?.kontakBaru) {
+      kontakBaruConfig = { ...kontakBaruConfig, ...sessionSettings.config.kontakBaru };
+    }
+
+    if (state) this.migrasiKunciLid(state);
+
     ab = {
       rateLimiter: new RateLimiter(cfg),
       warmup: new WarmUp(cfg, state?.warmup, isMature),
@@ -264,6 +283,8 @@ export class SessionManager {
       recovery: new BanRecoveryOrchestrator(cfg),
       replyRatio: new ReplyRatioGuard(replyRatioConfig),
       contactGraph: new ContactGraphWarmer(contactGraphConfig),
+      kontakBaru: new KontakBaruGuard(kontakBaruConfig),
+      batasTanpaOptIn: activePreset?.kontakBaruTanpaOptIn,
     };
     if (state?.rateLimiter) {
       // restore sliding window & known chats
@@ -283,8 +304,95 @@ export class SessionManager {
     if (state?.contactGraph) {
       try { ab.contactGraph.restoreState(state.contactGraph); } catch {}
     }
+    if (state?.kontakBaru) {
+      try { ab.kontakBaru.restoreState(state.kontakBaru); } catch {}
+    }
     this.antiban.set(sessionId, ab);
+
+    // Kontak dikenal = pernah mengirim pesan pribadi ke sesi ini. Dulu daftar
+    // ini tidak pernah diisi, sehingga timelock 463 ikut memblokir pelanggan
+    // lama dan setiap penerima dianggap kontak baru.
+    try {
+      for (const nomor of listNomorPernahMenghubungi(sessionId)) this.registerKnownChat(sessionId, nomor);
+    } catch (e) {
+      console.warn(`[session:${sessionId}] Gagal memuat kontak dikenal dari inbox:`, e);
+    }
     return ab;
+  }
+
+  /**
+   * Satukan entri `@lid` di state reply-ratio & contact graph ke JID nomor.
+   *
+   * Sebelum perbaikan, balasan dicatat dengan `remoteJid` mentah (umumnya
+   * `@lid`) sementara pengiriman dengan JID nomor, sehingga kontak yang aktif
+   * membalas terhitung tidak pernah membalas. Entri grup/newsletter juga
+   * dibuang: pesan grup bukan balasan atas pesan kita. Idempoten.
+   */
+  private migrasiKunciLid(state: AntiBanState): void {
+    const resolver = this.getLidResolver();
+    const bukanPribadi = (jid: string) => /@(g\.us|newsletter|broadcast)$/.test(jid);
+    const kunci = (jid: string) => (jid.endsWith('@lid') ? resolver.getPn(jid) ?? jid : jid);
+
+    const rr = state.replyRatio;
+    if (rr && Array.isArray(rr.contacts)) {
+      const gabung = new Map<string, { sent: number; received: number; cooledUntil?: number }>();
+      for (const [jid, r] of rr.contacts as Array<[string, any]>) {
+        if (bukanPribadi(jid)) continue;
+        const k = kunci(jid);
+        const lama = gabung.get(k);
+        if (!lama) {
+          gabung.set(k, { sent: r?.sent || 0, received: r?.received || 0, ...(r?.cooledUntil ? { cooledUntil: r.cooledUntil } : {}) });
+        } else {
+          lama.sent += r?.sent || 0;
+          lama.received += r?.received || 0;
+          if (r?.cooledUntil && !lama.cooledUntil) lama.cooledUntil = r.cooledUntil;
+        }
+      }
+      // Cooldown yang muncul karena balasan tidak terlihat dicabut.
+      for (const r of gabung.values()) if (r.received > 0) delete r.cooledUntil;
+      rr.contacts = [...gabung.entries()];
+      rr.globalSent = [...gabung.values()].reduce((n, r) => n + r.sent, 0);
+      rr.globalReceived = [...gabung.values()].reduce((n, r) => n + r.received, 0);
+    }
+
+    const cg = state.contactGraph;
+    if (cg && Array.isArray(cg.contacts)) {
+      const gabung = new Map<string, any>();
+      for (const [jid, r] of cg.contacts as Array<[string, any]>) {
+        if (bukanPribadi(jid)) continue;
+        const k = kunci(jid);
+        const lama = gabung.get(k);
+        if (!lama || r?.state === 'known') gabung.set(k, r);
+      }
+      cg.contacts = [...gabung.entries()];
+    }
+  }
+
+  /** Konteks anggaran kontak baru: umur nomor dari warm-up + batas pengganti. */
+  private konteksKontakBaru(ab: { warmup: WarmUp }, batas?: { maxPerHari: number; maxPerJam: number }) {
+    return { faktorUmur: ab.warmup.faktorKontakBaru(), msKeHariBerikut: ab.warmup.msKeHariBerikut(), batas };
+  }
+
+  /** Operator sudah melanjutkan antrean manual saat risiko critical. */
+  private healthDiakui(sessionId: string): boolean {
+    return (this.healthDiakuiSampai.get(sessionId) ?? 0) > Date.now();
+  }
+
+  /**
+   * Tampil online selama aktif mengirim, lalu offline setelah 2-5 menit diam.
+   * Menggantikan `markOnlineOnConnect: true` yang membuat nomor online terus.
+   */
+  private async tandaiAktif(sessionId: string): Promise<void> {
+    if (typeof this.engine.setOnline !== 'function') return;
+    const lama = this.onlineTimers.get(sessionId);
+    if (lama) clearTimeout(lama);
+    else await this.engine.setOnline(sessionId, true);
+    const timer = setTimeout(() => {
+      this.onlineTimers.delete(sessionId);
+      void this.engine.setOnline?.(sessionId, false);
+    }, 120_000 + Math.random() * 180_000);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.onlineTimers.set(sessionId, timer);
   }
 
   private persistAntiBan(sessionId: string): void {
@@ -298,6 +406,7 @@ export class SessionManager {
       recovery: ab.recovery.exportState(),
       replyRatio: ab.replyRatio.exportState(),
       contactGraph: ab.contactGraph.exportState(),
+      kontakBaru: ab.kontakBaru.exportState(),
     };
     try {
       saveAntiBanState(sessionId, JSON.stringify(state));
@@ -603,8 +712,14 @@ export class SessionManager {
   }
 
   /** Resume antrean blast yang tertahan */
-  resumeQueue(sessionId: string): { success: boolean; status: QueueSessionStatus } {
+  resumeQueue(sessionId: string, opsi: { manual?: boolean } = {}): { success: boolean; status: QueueSessionStatus } {
     this.batalkanAutoResume(sessionId);
+    // Operator melanjutkan sendiri saat risiko critical = keputusan sadar.
+    // Guard risiko tidak menahan lagi selama 1 jam.
+    if (opsi.manual && this.getHealth(sessionId).isPaused()) {
+      this.healthDiakuiSampai.set(sessionId, Date.now() + 3_600_000);
+      console.warn(`[session:${sessionId}] Operator melanjutkan antrean saat risiko critical — guard risiko dilewati 1 jam.`);
+    }
     this.pausedSessions.set(sessionId, { isPaused: false, reason: undefined });
     this.persistQueuePauseState();
     console.log(`[session:${sessionId}] ▶️ Antrean blast di-resume`);
@@ -759,12 +874,17 @@ export class SessionManager {
     return { success: true, batchId, clearedCount: totalCleared };
   }
 
-  /** Daftarkan kontak yang pernah chat (dari engine/listSessions) */
-  registerKnownChat(sessionId: string, jid: string): void {
+  /**
+   * Daftarkan nomor yang pernah mengirim pesan ke sesi ini sebagai kontak dikenal.
+   * Kunci rate limiter adalah nomor polos (sama dengan `msg.to`), kunci timelock
+   * adalah JID nomor (sama dengan `jid` di processQueue).
+   */
+  registerKnownChat(sessionId: string, nomor: string): void {
     try {
       const ab = this.getAntiBan(sessionId);
-      ab.rateLimiter.markKnownChat(jid);
-      ab.timelock.registerKnownChat(jid);
+      ab.rateLimiter.markKnownChat(nomor);
+      ab.timelock.registerKnownChat(`${nomor}@s.whatsapp.net`);
+      ab.kontakBaru.tandaiDikenal(nomor);
     } catch {}
   }
 
@@ -786,22 +906,46 @@ export class SessionManager {
     this.persistAntiBan(sessionId);
   }
 
-  /** Pesan masuk — catat replyRatio + contactGraph (mereka responsif = sehat) */
-  onIncoming(sessionId: string, jid: string): void {
+  /**
+   * Pesan pribadi masuk. `nomor` sudah dinormalisasi oleh inbox (LID ->
+   * nomor), sehingga cocok dengan kunci yang dipakai saat mengirim.
+   */
+  onIncoming(sessionId: string, nomor: string): void {
     const ab = this.getAntiBan(sessionId);
+    const jid = `${nomor}@s.whatsapp.net`;
     ab.replyRatio.recordReceived(jid);
     ab.contactGraph.recordIncoming(jid);
+    this.registerKnownChat(sessionId, nomor);
     this.persistAntiBan(sessionId);
   }
 
-  /** Record error 463 (reachout restricted) → timelock guard & query durasi pasti dari WA */
-  async record463(sessionId: string): Promise<void> {
+  /**
+   * Jumlah terbaru kontak yang memblokir sesi ini. Lonjakan dalam 24 jam
+   * menghentikan kontak baru selama 24 jam dan menaikkan skor risiko.
+   */
+  catatJumlahBlokir(sessionId: string, jumlah: number): void {
     try {
       const ab = this.getAntiBan(sessionId);
-      ab.timelock.record463Error();
+      const hasil = ab.kontakBaru.catatJumlahBlokir(jumlah);
+      if (hasil.lonjakan) {
+        console.warn(`[AntiBan] Sesi ${sessionId}: ${hasil.kenaikan} kontak baru memblokir dalam 24 jam — kontak baru dihentikan 24 jam.`);
+        this.getHealth(sessionId).recordBlocklistJump(hasil.kenaikan);
+        this.persistHealth(sessionId);
+      }
       this.persistAntiBan(sessionId);
-      // 463 = reachout timelock resmi dari server WA. Ini sinyal berat.
-      this.getHealth(sessionId).recordReachoutTimelock('463');
+    } catch {}
+  }
+
+  /** Record error 463 (reachout restricted) → timelock guard & query durasi pasti dari WA */
+  async record463(sessionId: string, kode = '463'): Promise<void> {
+    try {
+      const ab = this.getAntiBan(sessionId);
+      // 475 ("capped") juga pembatasan kontak baru dari server: ditangani sama.
+      ab.timelock.record463Error();
+      ab.kontakBaru.catatSanksi(kode);
+      this.persistAntiBan(sessionId);
+      // 463/475 = pembatasan resmi dari server WA. Ini sinyal berat.
+      this.getHealth(sessionId).recordReachoutTimelock(kode);
       this.persistHealth(sessionId);
 
       // Query langsung durasi sanksi resmi dari WhatsApp server
@@ -1126,6 +1270,17 @@ export class SessionManager {
           ...ab.contactGraph.getStats(),
           batchApprovals: ab.contactGraph.getBatchApprovals(),
         },
+        kontakBaru: {
+          ...ab.kontakBaru.getStats(this.konteksKontakBaru(ab)),
+          config: ab.kontakBaru.getConfig(),
+          batasTanpaOptIn: ab.batasTanpaOptIn ?? null,
+        },
+        jamKirim: {
+          jendela: ab.rateLimiter.getConfig().jamKirim ?? null,
+          zona: ZONA_JAM_KIRIM,
+          msSampaiBuka: msSampaiJamKirim(ab.rateLimiter.getConfig().jamKirim),
+        },
+        healthDiakuiSampai: this.healthDiakui(sessionId) ? this.healthDiakuiSampai.get(sessionId) : null,
         // Health monitor: skor risiko ban, alasan, dan rekomendasi tindakan.
         health: this.getHealth(sessionId).getStatus(),
         lid: this.getLidResolver().getStats(),
@@ -1193,6 +1348,13 @@ export class SessionManager {
       mergedContactGraph = { ...mergedContactGraph, ...customConfig.contactGraph };
     }
     ab.contactGraph.updateConfig(mergedContactGraph);
+
+    ab.kontakBaru.updateConfig({
+      ...DEFAULT_KONTAK_BARU_CONFIG,
+      ...(targetPreset?.kontakBaru || {}),
+      ...(customConfig?.kontakBaru || {}),
+    });
+    ab.batasTanpaOptIn = targetPreset?.kontakBaruTanpaOptIn;
 
     // Jika preset broadcast atau dinonaktifkan, bersihkan cooldown lama yang tersangkut
     if (preset === 'broadcast' || mergedReplyRatio.enabled === false) {
@@ -1329,33 +1491,18 @@ export class SessionManager {
         const jid = this.getLidResolver().resolveCanonical(`${msg.to}@s.whatsapp.net`, 'processQueue');
         const content = msg.text || msg.caption || '';
 
-        // 3b. Whitelist penerima kampanye.
+        // 4. Pengecekan Anti-Ban (jalur blast)
         //
-        // Didaftarkan DI SINI, bukan di enqueue(): saat enqueue() nomor masih mentah
-        // (mis. '0811...') sedangkan jid sudah dinormalisasi ('62811...@s.whatsapp.net'),
-        // jadi approval tidak akan pernah cocok. Titik ini menjamin jid identik dengan
-        // yang dipakai canMessage() di bawah.
+        // Guard di bawah ini bersifat SEMENTARA: pesan TIDAK ditandai 'failed'
+        // (permanen, hilang dari antrean), melainkan dikembalikan ke depan antrean
+        // lalu antrean dijeda sampai blokirnya lewat — lihat scheduleAutoResume().
+        // `retryInMs: null` = menunggu keputusan operator, tanpa lanjut otomatis.
         //
-        // Kuncinya pasangan (batchId, jid): nomor yang lolos di satu kampanye tetap
-        // 'stranger' di pengiriman lain dan tetap wajib handshake.
-        if (msg.batchId) {
-          ab.contactGraph.approveBatchRecipients([jid], msg.batchId);
-        }
-
-        // 4. Pengecekan Anti-Ban
-        //
-        // Guard di bawah ini bersifat SEMENTARA: pemblokirannya akan hilang sendiri
-        // (timelock expired, cooldown reply-ratio habis, handshake selesai). Karena itu
-        // pesan TIDAK ditandai 'failed' (itu permanen dan menghilangkan pesan dari
-        // antrean), melainkan dikembalikan ke depan antrean lalu antrean dijeda
-        // sampai waktu blokirnya lewat — lihat scheduleAutoResume().
-        //
-        // Catatan: guard warm-up TIDAK di sini. Ia diperiksa di resolveSession()
-        // saat memilih sesi, sehingga sudah terjadi sebelum pesan mencapai titik
-        // ini. Pencatatannya dilakukan di sana lewat resolveSession() -> lihat
-        // catatan di checkHealth().
+        // Warm-up kini juga diperiksa di sini. Sebelumnya hanya di
+        // resolveSession(), yang pada instalasi satu sesi cuma mencatat 'allow',
+        // sehingga kuota warm-up tidak pernah menahan apa pun.
         if (!isHighPriority) {
-          let blocked: { reason: string; retryInMs: number; needsHandshake?: boolean } | null = null;
+          let blocked: { reason: string; retryInMs: number | null } | null = null;
 
           // Setiap guard di bawah dicatat hasilnya lewat evaluateGuard(), termasuk
           // yang MELOLOSKAN. Guard yang menahan sudah punya console.warn, tapi yang
@@ -1369,21 +1516,66 @@ export class SessionManager {
             recipientHash: hashRecipient(msg.to),
             preset: getSessionAntiBanPreset(sessionId),
           };
+          const catatBlok = (guard: 'healthRisk' | 'jamKirim' | 'warmup' | 'optOut', reason: string, metrics?: Record<string, unknown>) =>
+            recordGuardDecision({ ...decisionBase, guard, decision: 'block', reason, metrics: metrics ?? null, threshold: null });
 
-          const recoveryDecision = evaluateGuard(
-            { ...decisionBase, guard: 'recovery' },
-            () => ab.recovery.beforeSend(),
-            { allowReason: 'Tidak ada pemulihan ban yang aktif' },
-          );
-          if (!recoveryDecision.allowed) {
-            blocked = { reason: `🚑 ${recoveryDecision.reason}`, retryInMs: ab.recovery.remainingMs() };
+          // 4a. Opt-out: orang yang pernah minta STOP ke chatbot tidak dikirimi
+          // blast. Mereka penerima yang paling mungkin melapor.
+          if (msg.batchId && isOptedOut(sessionId, msg.to)) {
+            catatBlok('optOut', 'Penerima sudah meminta berhenti (opt-out)');
+            updateMessageStatus(msg.id, 'cancelled', 'Penerima sudah meminta berhenti (opt-out)');
+            msg.status = 'cancelled';
+            continue;
+          }
+
+          // 4b. Risiko critical dari health monitor. Dulu `autoPauseAt` hanya
+          // konfigurasi: tidak ada jalur kirim yang memeriksanya.
+          const health = this.getHealth(sessionId);
+          if (health.isPaused() && !this.healthDiakui(sessionId)) {
+            const st = health.getStatus();
+            const alasan = `Risiko ban CRITICAL (skor ${st.score}): ${st.reasons[0]}. Lanjutkan manual bila sudah ditinjau.`;
+            catatBlok('healthRisk', alasan, { score: st.score, risk: st.risk });
+            blocked = { reason: `🩺 ${alasan}`, retryInMs: null };
+          }
+
+          // 4c. Jam kirim. Jitter 0-20 menit supaya antrean tidak serentak
+          // keluar tepat saat jendela dibuka.
+          if (!blocked) {
+            const jendela = ab.rateLimiter.getConfig().jamKirim;
+            const tunggu = msSampaiJamKirim(jendela);
+            if (tunggu > 0 && jendela) {
+              const alasan = `Di luar jam kirim blast (${jendela.mulai}.00-${jendela.selesai}.00)`;
+              catatBlok('jamKirim', alasan, { msSampaiBuka: tunggu });
+              blocked = { reason: `🌙 ${alasan}`, retryInMs: tunggu + Math.floor(Math.random() * 20 * 60_000) };
+            }
+          }
+
+          // 4d. Warm-up harian.
+          if (!blocked && !ab.warmup.canSend()) {
+            const ws = ab.warmup.getStatus();
+            const alasan = `Kuota warm-up hari ke-${ws.day} habis (${ws.todaySent}/${ws.todayLimit})`;
+            catatBlok('warmup', alasan, { day: ws.day, todaySent: ws.todaySent, todayLimit: ws.todayLimit });
+            blocked = { reason: `🌱 ${alasan}`, retryInMs: ab.warmup.msKeHariBerikut() };
           }
 
           if (!blocked) {
+            const recoveryDecision = evaluateGuard(
+              { ...decisionBase, guard: 'recovery' },
+              () => ab.recovery.beforeSend(),
+              { allowReason: 'Tidak ada pemulihan ban yang aktif' },
+            );
+            if (!recoveryDecision.allowed) {
+              blocked = { reason: `🚑 ${recoveryDecision.reason}`, retryInMs: ab.recovery.remainingMs() };
+            }
+          }
+
+          if (!blocked) {
+            // Kontak dikenal (pernah mengirim pesan ke kita) tetap boleh dikirimi
+            // saat timelock: 463 hanya membatasi kontak baru.
             const timelockDecision = evaluateGuard(
               { ...decisionBase, guard: 'timelock' },
               () => ab.timelock.canSend(jid),
-              { allowReason: 'Tidak ada timelock 463 aktif untuk kontak ini' },
+              { allowReason: 'Tidak ada timelock 463 aktif, atau penerima kontak dikenal' },
             );
             if (!timelockDecision.allowed) {
               blocked = { reason: `⛔ ${timelockDecision.reason}`, retryInMs: ab.timelock.remainingMs() };
@@ -1416,30 +1608,24 @@ export class SessionManager {
           }
 
           if (!blocked) {
-            // Guard yang paling relevan untuk kasus ban: mengirim ke kontak yang
-            // belum pernah berinteraksi. Kalau preset mematikannya, itu WAJIB
-            // terlihat di audit — bukan tersembunyi sebagai 'allow' biasa.
-            const cgConfig = ab.contactGraph.getConfig();
-            const cg = evaluateGuard(
-              { ...decisionBase, guard: 'contactGraph' },
-              () => ab.contactGraph.canMessage(jid, msg.batchId),
-              {
-                allowReason: cgConfig.enabled
-                  ? 'Kontak dikenal atau handshake terpenuhi'
-                  : 'Guard contact graph NONAKTIF pada preset ini — kontak dingin lolos tanpa pemeriksaan',
-                threshold: {
-                  enabled: cgConfig.enabled,
-                  handshakeMinDelayMs: cgConfig.handshakeMinDelayMs,
-                  maxStrangerMessagesPerDay: cgConfig.maxStrangerMessagesPerDay,
-                },
-              },
-            );
-            if (!cg.allowed) {
-              blocked = {
-                reason: `🕸️ ${cg.reason}`,
-                retryInMs: ab.contactGraph.remainingMs(jid),
-                needsHandshake: cg.needsHandshake,
-              };
+            // 4h. Anggaran kontak baru — menggantikan contact graph, yang
+            // "handshake"-nya hanya penundaan dan selalu dilewati blast karena
+            // setiap penerima otomatis di-whitelist batch-nya sendiri.
+            const batas = msg.optIn ? undefined : ab.batasTanpaOptIn;
+            const kb = ab.kontakBaru.canSend(msg.to, this.konteksKontakBaru(ab, batas));
+            const kbCfg = ab.kontakBaru.getConfig();
+            recordGuardDecision({
+              ...decisionBase,
+              guard: 'kontakBaru',
+              decision: kb.allowed ? 'allow' : 'block',
+              reason: kb.allowed
+                ? (kb.metrics.dikenal ? 'Kontak dikenal (pernah mengirim pesan)' : `Kontak baru dalam anggaran (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`)
+                : kb.reason ?? 'Anggaran kontak baru habis',
+              metrics: { ...kb.metrics, optIn: Boolean(msg.optIn) },
+              threshold: { maxPerHari: batas?.maxPerHari ?? kbCfg.maxPerHari, maxPerJam: batas?.maxPerJam ?? kbCfg.maxPerJam, minRasioBalasan: kbCfg.minRasioBalasan },
+            });
+            if (!kb.allowed) {
+              blocked = { reason: `🆕 ${kb.reason}`, retryInMs: kb.retryInMs };
             }
           }
 
@@ -1454,12 +1640,8 @@ export class SessionManager {
             }
             console.warn(`[session:${sessionId}] ${blocked.reason} — pesan ditahan, antrean dijeda sementara.`);
             this.pauseQueue(sessionId, blocked.reason);
-            // Handshake contactGraph menunggu aksi (kontak harus jadi 'known'
-            // dulu), bukan menunggu waktu. Auto-resume di sini akan berputar:
-            // dibuka, diblokir lagi, dijadwalkan lagi. Jadi jeda ini dibiarkan
-            // menunggu operator — sengaja TANPA needsResumeAt.
-            if (blocked.needsHandshake) {
-              console.warn(`[session:${sessionId}] Jeda menunggu handshake manual — tidak dijadwalkan auto-resume.`);
+            if (blocked.retryInMs === null) {
+              console.warn(`[session:${sessionId}] Jeda menunggu keputusan operator — tidak dijadwalkan auto-resume.`);
             } else {
               this.scheduleAutoResume(sessionId, blocked.retryInMs);
             }
@@ -1467,20 +1649,53 @@ export class SessionManager {
           }
         }
 
-        // 5. Cek eksistensi nomor di WhatsApp
+        // 5. Cek nomor terdaftar di WhatsApp, lewat cache 30 hari.
+        //
+        // Tanpa cache, setiap pesan memicu satu pencarian ke server WhatsApp —
+        // pencarian nomor massal adalah pola scraping. Dulu kegagalan cek juga
+        // dianggap "nomor ada" lalu pesan tetap dikirim.
         if (typeof this.engine.checkOnWhatsApp === 'function') {
-          try {
-            const check = await this.engine.checkOnWhatsApp(sessionId, msg.to);
-            if (!check.exists) {
-              console.warn(`[session:${sessionId}] Nomor ${msg.to} TIDAK terdaftar di WhatsApp`);
-              updateMessageStatus(msg.id, 'not_registered', 'Nomor tidak terdaftar di WhatsApp');
-              msg.status = 'not_registered';
-              continue;
+          let ada = getCekNomor(msg.to);
+          if (ada === null) {
+            try {
+              const check = await this.engine.checkOnWhatsApp(sessionId, msg.to);
+              ada = Boolean(check.exists);
+              simpanCekNomor(msg.to, ada);
+            } catch (err: any) {
+              console.warn(`[session:${sessionId}] Gagal verifikasi WhatsApp untuk ${msg.to}: ${err?.message || err} — pesan ditahan, dicoba lagi 60 detik.`);
+              recordGuardDecision({
+                sessionId,
+                guard: 'cekNomor',
+                decision: 'block',
+                reason: `Cek nomor gagal: ${err?.message || err}`,
+                messageId: msg.id,
+                batchId: msg.batchId ?? null,
+                recipientHash: hashRecipient(msg.to),
+                preset: getSessionAntiBanPreset(sessionId),
+                metrics: null,
+                threshold: null,
+              });
+              if (isHighPriority) {
+                if (!this.priorityQueues.has(sessionId)) this.priorityQueues.set(sessionId, []);
+                this.priorityQueues.get(sessionId)!.unshift(msg);
+              } else {
+                this.holdMessageAtFront(sessionId, msg);
+              }
+              const coba = setTimeout(() => void this.processQueue(sessionId), 60_000);
+              if (typeof coba.unref === 'function') coba.unref();
+              break;
             }
-          } catch (err: any) {
-            console.warn(`[session:${sessionId}] Gagal verifikasi WhatsApp untuk ${msg.to}:`, err?.message || err);
+          }
+          if (!ada) {
+            console.warn(`[session:${sessionId}] Nomor ${msg.to} TIDAK terdaftar di WhatsApp`);
+            updateMessageStatus(msg.id, 'not_registered', 'Nomor tidak terdaftar di WhatsApp');
+            msg.status = 'not_registered';
+            continue;
           }
         }
+
+        // Tampil online hanya selama sesi aktif mengirim.
+        await this.tandaiAktif(sessionId);
 
         // 6. Rate Limiter & Delay Pacing
         if (isHighPriority) {
@@ -1642,6 +1857,7 @@ export class SessionManager {
           ab.warmup.record();
           ab.replyRatio.recordSent(jid);
           ab.contactGraph.recordSent(jid);
+          ab.kontakBaru.catatTerkirim(msg.to);
           // CATATAN: jangan panggil ab.reconnect.onReconnect() di sini.
           // ReconnectThrottle menurunkan kecepatan ke 10% selama 60s setelah reconnect;
           // memanggilnya tiap pesan sukses membuat multiplier selalu ~0.1 sehingga

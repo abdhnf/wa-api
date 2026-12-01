@@ -25,6 +25,7 @@ export interface AntiBanState {
   recovery?: any;
   replyRatio?: any;
   contactGraph?: any;
+  kontakBaru?: any;
 }
 
 export interface AntiBanConfig {
@@ -45,6 +46,12 @@ export interface AntiBanConfig {
   resumeBufferMs: number;
   typingWPM: number;
   typingWPMStdDev: number;
+  /**
+   * Jendela jam kirim blast (jam lokal ANTIBAN_TZ, default Asia/Jakarta).
+   * `mulai` inklusif, `selesai` eksklusif. null = tanpa batas jam.
+   * Balasan chatbot/inbox (antrean prioritas) tidak terkena.
+   */
+  jamKirim?: { mulai: number; selesai: number } | null;
   /**
    * Konfigurasi ContactGraphWarmer. Dulu guard ini dibangun dengan `cfg` utuh
    * (AntiBanConfig) yang tidak punya field apa pun milik contactGraph, sehingga

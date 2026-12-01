@@ -35,7 +35,12 @@ export type GuardName =
   | 'warmup'
   | 'rateLimiter'
   | 'identicalContent'
-  | 'sessionHealth';
+  | 'sessionHealth'
+  | 'healthRisk'
+  | 'jamKirim'
+  | 'kontakBaru'
+  | 'optOut'
+  | 'cekNomor';
 
 export type GuardDecision = 'allow' | 'block' | 'warn';
 

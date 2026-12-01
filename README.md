@@ -512,12 +512,24 @@ curl -s -X POST https://wa-api.domain.com/api/v1/chatbot/test \
 ---
 
 ## 7. Anti-Ban Engine & Telemetry
-Gateway ini dilengkapi modul mitigasi pemblokiran 8 layer:
-1. **Adaptive Jitter Delay:** Delay pengiriman acak antar pesan (3.000ms – 12.000ms).
-2. **Timelock Protection (463):** Pacing throttling jika rasio pesan keluar melonjak tajam.
-3. **Sirkadian Rhythm Delay:** Penyesuaian kecepatan pengiriman di jam istirahat malam.
-4. **Number Warmup Mode:** Pembatasan volume otomatis untuk nomor WhatsApp yang baru terdaftar.
-5. **Session Health Telemetry:** Monitoring status socket, auto-reconnect, dan graceful backoff.
+Baileys adalah klien tidak resmi: anti-ban **menurunkan** risiko ban, tidak menghilangkannya.
+Dasar dan angka-angkanya dijelaskan di [`docs/rancangan-penguatan-antiban.md`](docs/rancangan-penguatan-antiban.md).
+
+Guard yang menahan antrean blast (pesan dikembalikan ke antrean, bukan digagalkan):
+1. **Warm-up 14 hari:** kuota harian naik bertahap; hari 1-2 hanya untuk kontak yang pernah mengirim pesan.
+2. **Kuota & jeda:** jeda acak 10-60 detik (per preset), kuota per menit/jam/hari.
+3. **Anggaran kontak baru:** batas penerima yang belum pernah mengirim pesan ke nomor ini, dipotong bila rasio balasan rendah atau ada lonjakan blokir.
+4. **Jam kirim:** blast hanya di jendela preset (default 07.00-21.00 WIB).
+5. **Timelock 463/475:** kontak baru dibekukan; kontak lama tetap bisa dihubungi.
+6. **Reply ratio, ban recovery, skor risiko critical, opt-out (STOP), dan cache cek nomor.**
+
+| Preset | Jeda | Pesan/hari | Kontak baru/hari | Jam kirim |
+|---|---|---|---|---|
+| Strict | 20-60 dtk | 200 | 20 | 08-20 |
+| Balanced | 10-30 dtk | 600 | 80 | 07-21 |
+| Broadcast | 15-45 dtk | 800 | 200 (opt-in) / 80 | 07-21 |
+
+Blast (`/messages/send-bulk`) selalu masuk antrean normal; kirim `optIn: true` untuk daftar yang sudah memberi izin.
 
 ---
 

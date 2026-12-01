@@ -43,6 +43,11 @@ export interface OutboundMessage {
   mode: MessageMode;
   to: string;
   batchId?: string;
+  /**
+   * Penerima batch ini sudah memberi izin (opt-in). Preset broadcast memberi
+   * anggaran kontak baru penuh hanya untuk pesan opt-in.
+   */
+  optIn?: boolean;
   text?: string;
   mediaUrl?: string;
   mediaBase64?: string;

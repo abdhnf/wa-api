@@ -419,3 +419,19 @@ export function getAntiBanState(sessionId: string): string | null {
 export function saveAntiBanState(sessionId: string, state: string): void {
   db.prepare('UPDATE sessions SET antiban_state = ? WHERE id = ?').run(state, sessionId);
 }
+
+/** Umur cache cek nomor WhatsApp. */
+export const CEK_NOMOR_TTL_MS = 30 * 24 * 3600 * 1000;
+
+/** Hasil cek nomor yang masih segar, atau null bila belum pernah / kedaluwarsa. */
+export function getCekNomor(nomor: string, now = Date.now()): boolean | null {
+  const row = db.prepare('SELECT ada, dicek_pada FROM cek_nomor_wa WHERE nomor = ?').get(nomor) as any;
+  if (!row || now - Number(row.dicek_pada) > CEK_NOMOR_TTL_MS) return null;
+  return Number(row.ada) === 1;
+}
+
+export function simpanCekNomor(nomor: string, ada: boolean, now = Date.now()): void {
+  db.prepare(
+    'INSERT INTO cek_nomor_wa (nomor, ada, dicek_pada) VALUES (?, ?, ?) ON CONFLICT(nomor) DO UPDATE SET ada = excluded.ada, dicek_pada = excluded.dicek_pada',
+  ).run(nomor, ada ? 1 : 0, now);
+}
