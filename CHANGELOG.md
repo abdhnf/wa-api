@@ -5,6 +5,39 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — kontrol antrean: jeda semua, start & stop satuan
+
+Tombol "Jeda Antrean" di Live Monitor hanya menahan antrean blast: balasan
+chatbot/inbox (antrean prioritas) tetap keluar, dan pesan yang sedang menjalani
+jeda aman (sampai 60 detik) tetap terkirim walau antrean sudah dijeda. Tombol
+"Lanjutkan" di baris pesan ternyata melanjutkan seluruh antrean, dan belum ada
+cara menghentikan pesan.
+
+### Added
+
+- `POST /messages/:id/start` — start satuan: kirim satu pesan yang masih antre
+  sekarang walau sesi atau batch-nya dijeda. Pesan lain tetap tertahan; guard
+  anti-ban dan jeda aman tetap berlaku.
+- `POST /messages/:id/cancel` — stop satuan untuk pesan `queued` atau `pacing`.
+- Parameter `semua` pada `POST /sessions/:id/queue/pause` (ikut menahan antrean
+  prioritas) dan `POST /sessions/:id/queue/clear` (ikut membatalkan antrean
+  prioritas). Field `pauseAll` di `GET /sessions/:id/queue/status`.
+- Panel Live Monitor: tombol Jeda Semua / Lanjutkan Semua / Stop Semua, serta
+  Start, Stop, dan Kirim Ulang per baris pesan.
+
+### Fixed
+
+- Jeda dan stop kini dicek ulang tepat sebelum pesan dikirim; pesan yang sedang
+  pacing dikembalikan ke antrean (jeda) atau dibuang (stop).
+- Jeda manual membatalkan auto-resume yang masih terjadwal dari jeda otomatis
+  guard, yang sebelumnya bisa membuka antrean yang sengaja dijeda operator.
+- Start satuan yang ditahan guard tidak menimpa alasan jeda operator dan tidak
+  menjadwalkan auto-resume.
+- `POST /messages/:id/retry` memeriksa kepemilikan sesi (sebelumnya pengguna
+  mana pun bisa me-retry pesan milik pengguna lain) dan menolak pesan yang masih
+  antre atau sudah terkirim, supaya tidak terkirim dua kali.
+
+---
 ## [Unreleased] — inbox, webhook yang benar-benar mengirim, dan chatbot
 
 Sebelum ini gateway hanya bisa mengirim. `messages.upsert` dipakai untuk mencatat

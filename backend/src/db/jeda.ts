@@ -21,6 +21,12 @@ export interface PersistedPauseEntry {
    * restart akan berubah menjadi jeda permanen tanpa cara pulih.
    */
   needsResumeAt?: number;
+  /**
+   * true = jeda menahan SELURUH antrean sesi, termasuk antrean prioritas
+   * (balasan chatbot & balasan manual). Kosong/false = hanya antrean blast,
+   * yaitu perilaku jeda otomatis dari guard anti-ban.
+   */
+  semua?: boolean;
 }
 
 export interface PersistedPauseState {

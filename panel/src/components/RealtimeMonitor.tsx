@@ -2,14 +2,15 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Activity, ShieldAlert, Zap, Pause, Play, RefreshCw,
   CheckCircle2, CheckCheck, Clock, AlertTriangle, Send, Sliders, Loader2,
-  FileText, Image as ImageIcon, MapPin, Users, XCircle,
+  FileText, Image as ImageIcon, MapPin, Users, XCircle, Square,
   ArrowUpRight, ShieldCheck, UserCheck, Radio, Sparkles, Settings2, HelpCircle, ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
   Search, Info, Timer
 } from 'lucide-react';
 import { type QueueItem, type Session, EMPTY_SESSIONS, EMPTY_QUEUE } from '../dummyData';
 import { MessageStatusBadge, JamStatus } from '../lib/messageStatus';
-import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiUpdateSessionProfile, apiGetBatchApproval, apiApproveBatchRecipients, apiRevokeBatchApproval } from '../api';
+import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiUpdateSessionProfile, apiGetBatchApproval, apiApproveBatchRecipients, apiRevokeBatchApproval } from '../api';
 import { Toast } from './Toast';
+import { ConfirmDialog } from './ui/Modal';
 import { AutoRotateSettings } from './AutoRotateSettings';
 import { AdminCommandCenter } from './AdminCommandCenter';
 
@@ -148,7 +149,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
    const q = recipientSearchQuery.trim().toLowerCase();
    return batchApprovalData.recipients.filter((jid) => jid.toLowerCase().includes(q));
  }, [batchApprovalData, recipientSearchQuery]);
- const [queueStatus, setQueueStatus] = useState<{ isPaused: boolean; pauseReason?: string; pendingCount: number; priorityPendingCount?: number; vipPendingCount?: number; autoResumeInMs?: number | null; byStatus?: Record<string, number>; totalMessages?: number } | null>(null);
+ const [queueStatus, setQueueStatus] = useState<{ isPaused: boolean; pauseReason?: string; pauseAll?: boolean; pendingCount: number; priorityPendingCount?: number; vipPendingCount?: number; autoResumeInMs?: number | null; byStatus?: Record<string, number>; totalMessages?: number } | null>(null);
  const [pausingQueue, setPausingQueue] = useState(false);
  /** Terjemahan alasan jeda + apakah operator perlu bertindak. */
  const pauseInfo = useMemo(() => classifyPauseReason(queueStatus?.pauseReason), [queueStatus?.pauseReason]);
@@ -205,6 +206,10 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  const sentCount = countOf(['sent']);
  const failedCount = countOf(['failed', 'invalid_number', 'not_registered']);
  const cancelledCount = countOf(['cancelled']);
+ // Pesan di antrean memori yang ditahan jeda. Antrean prioritas hanya ikut
+ // tertahan bila jedanya "semua" (jeda dari panel), bukan jeda otomatis guard.
+ const heldCount = (queueStatus?.pendingCount ?? 0) + (queueStatus?.pauseAll ? (queueStatus?.priorityPendingCount ?? 0) : 0);
+ const waitingCount = (queueStatus?.pendingCount ?? 0) + (queueStatus?.priorityPendingCount ?? 0);
  const totalCount = hasFullStats ? (queueStatus?.totalMessages ?? 0) : queue.length;
 
  // Fetch sessions real + auto-refresh 10s
@@ -260,6 +265,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
      setQueueStatus({
        isPaused: qs.isPaused,
        pauseReason: qs.pauseReason,
+       pauseAll: qs.pauseAll,
        pendingCount: qs.pendingCount ?? 0,
        priorityPendingCount: qs.priorityPendingCount,
        vipPendingCount: qs.vipPendingCount,
@@ -348,11 +354,13 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  if (queueStatus?.isPaused) {
  const res = await apiResumeQueue(selectedSessionId);
  if (res?.status) setQueueStatus(res.status);
- showToast('Antrean blast berhasil dilanjutkan! ▶️');
+ showToast('Seluruh antrean dilanjutkan.');
  } else {
- const res = await apiPauseQueue(selectedSessionId, 'Dijeda manual dari monitor panel');
+ // Jeda dari panel menahan SELURUH antrean, termasuk balasan chatbot/inbox.
+ // Pesan tertentu tetap bisa dikirim lewat tombol Start di barisnya.
+ const res = await apiPauseQueue(selectedSessionId, 'Dijeda manual dari monitor panel', true);
  if (res?.status) setQueueStatus(res.status);
- showToast('Antrean blast berhasil dijeda! ⏸️', 'info');
+ showToast('Seluruh antrean dijeda. Gunakan Start di baris pesan untuk mengirim satu per satu.', 'info');
  }
  } catch (err: any) {
  showToast(err.message || 'Gagal mengubah status antrean', 'error');
@@ -524,6 +532,60 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  return next;
  });
  }
+ };
+
+ // Start/Stop satuan memakai set id yang sama dengan Retry supaya satu baris
+ // tidak bisa ditekan dua aksi sekaligus.
+ const tandaiSibuk = (messageId: string, sibuk: boolean) =>
+   setRetryingIds(prev => {
+     const next = new Set(prev);
+     if (sibuk) next.add(messageId); else next.delete(messageId);
+     return next;
+   });
+
+ const handleStartMessage = async (messageId: string) => {
+   tandaiSibuk(messageId, true);
+   try {
+     const res = await apiStartMessage(messageId);
+     showToast(res?.antreanDijeda
+       ? 'Pesan dikirim sendiri; antrean lain tetap dijeda. Jeda aman anti-ban tetap berlaku.'
+       : 'Pesan dipindah ke depan antrean. Jeda aman anti-ban tetap berlaku.');
+     fetchQueue();
+   } catch (err: any) {
+     showToast(`Gagal start pesan: ${err.message}`, 'error');
+   } finally {
+     tandaiSibuk(messageId, false);
+   }
+ };
+
+ const handleCancelMessage = async (messageId: string) => {
+   tandaiSibuk(messageId, true);
+   try {
+     await apiCancelMessage(messageId, 'Dihentikan dari monitor panel');
+     showToast('Pesan dihentikan dan tidak akan dikirim.', 'info');
+     fetchQueue();
+   } catch (err: any) {
+     showToast(`Gagal menghentikan pesan: ${err.message}`, 'error');
+   } finally {
+     tandaiSibuk(messageId, false);
+   }
+ };
+
+ const [confirmStopAll, setConfirmStopAll] = useState(false);
+ const [stoppingAll, setStoppingAll] = useState(false);
+ const handleStopAll = async () => {
+   if (!selectedSessionId) return;
+   setStoppingAll(true);
+   try {
+     const res = await apiClearQueue(selectedSessionId, 'Dihentikan semua dari monitor panel', true);
+     showToast(`${res?.clearedCount ?? 0} pesan dihentikan.`, 'info');
+     setConfirmStopAll(false);
+     fetchQueue();
+   } catch (err: any) {
+     showToast(`Gagal menghentikan antrean: ${err.message}`, 'error');
+   } finally {
+     setStoppingAll(false);
+   }
  };
 
  const handleEnqueueBulk = async () => {
@@ -1084,17 +1146,30 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
            ) : queueStatus?.isPaused ? (
              <>
                <Play size={12} />
-               {queueStatus.pendingCount > 0
-                 ? `Lanjutkan Antrean (${queueStatus.pendingCount} pesan tertahan)`
-                 : 'Lanjutkan Antrean'}
+               {heldCount > 0
+                 ? `Lanjutkan Semua (${heldCount} tertahan)`
+                 : 'Lanjutkan Semua'}
              </>
            ) : (
              <>
                <Pause size={12} />
-               Jeda Antrean
+               Jeda Semua
              </>
            )}
          </button>
+
+         {(waitingCount > 0 || inFlightCount > 0) && (
+           <button
+             type="button"
+             onClick={() => setConfirmStopAll(true)}
+             disabled={stoppingAll || !selectedSessionId}
+             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-50 whitespace-nowrap bg-clay-wash/70 hover:bg-clay-wash border border-clay-line/70 text-clay-deep"
+             title="Batalkan semua pesan yang belum terkirim di sesi ini"
+           >
+             <Square size={11} />
+             Stop Semua
+           </button>
+         )}
        </div>
 
        {/* Page Size Selector & Total Messages Counter */}
@@ -1145,6 +1220,12 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
          )}
        </p>
        <p className="text-[11px] text-ink-muted mt-0.5 leading-relaxed">{pauseInfo.detail}</p>
+       {queueStatus.pauseAll && (
+         <p className="text-[11px] text-ink-muted mt-1 flex items-center gap-1">
+           <Info size={11} className="shrink-0" />
+           Jeda ini juga menahan balasan chatbot dan inbox. Tekan Start pada baris pesan untuk mengirim satu pesan saja.
+         </p>
+       )}
        {typeof queueStatus.autoResumeInMs === 'number' && queueStatus.autoResumeInMs > 0 && (
          <p className="text-[11px] text-ink-muted mt-1 flex items-center gap-1">
            <Info size={11} className="shrink-0" />
@@ -1183,11 +1264,14 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
    </thead>
    <tbody className="divide-y divide-line/70">
      {queue.map(item => {
-       const isFailed = item.status === 'failed' || item.status === 'invalid_number';
-       // `queued` = belum pernah dicoba kirim. Dibedakan dari `failed` supaya
-       // operator tidak menekan Retry untuk pesan yang belum pernah gagal.
+       // Retry hanya untuk pesan yang tidak pernah sampai dan sudah keluar dari
+       // antrean; backend menolak retry untuk status lain.
+       const isRetryable = item.status === 'failed' || item.status === 'invalid_number' || item.status === 'cancelled';
+       // `queued` = belum pernah dicoba kirim: bisa di-Start atau di-Stop.
        const isQueued = item.status === 'queued' || item.status === 'pending';
-       const isRetrying = retryingIds.has(item.id);
+       // `pacing` = sedang jeda aman sebelum dikirim: masih bisa di-Stop.
+       const isPacing = item.status === 'pacing';
+       const isBusy = retryingIds.has(item.id);
        return (
          <tr key={item.id} className="hover:bg-surface-alt/40 transition">
            <td className="px-4 py-3 text-ink-muted whitespace-nowrap">
@@ -1213,31 +1297,44 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
            <td className="px-4 py-3 font-mono text-ink-faint">{(item.jitterDelayMs / 1000).toFixed(1)}s</td>
            <td className="px-4 py-3">{getStatusBadge(item.status, item.statusTimes)}</td>
            <td className="px-4 py-3 text-right">
-             {isFailed ? (
+             {isRetryable ? (
                <button
                  type="button"
-                 disabled={isRetrying}
+                 disabled={isBusy}
                  onClick={() => handleRetryMessage(item.id)}
                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-honey-wash/70 hover:bg-honey-wash border border-honey-line/70 text-honey-deep text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
-                 title="Kirim ulang pesan ini ke antrean"
+                 title="Masukkan pesan ini kembali ke antrean"
                >
-                 {isRetrying ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
-                 <span>Retry</span>
+                 {isBusy ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                 <span>{item.status === 'cancelled' ? 'Kirim Ulang' : 'Retry'}</span>
                </button>
-             ) : isQueued && queueStatus?.isPaused ? (
-               // Pesan ini tertahan karena antreannya dijeda — bukan karena gagal.
-               // Tindakan yang benar adalah melepas jeda, bukan retry (retry hanya
-               // menggandakan baris antrean untuk pesan yang belum pernah dicoba).
-               <button
-                 type="button"
-                 disabled={pausingQueue}
-                 onClick={handleToggleQueuePause}
-                 className="inline-flex items-center gap-1 px-2 py-1 rounded bg-pine-wash/70 hover:bg-pine-wash border border-pine-line/70 text-pine text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
-                 title="Pesan ini belum pernah dicoba kirim — lanjutkan antreannya"
-               >
-                 {pausingQueue ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
-                 <span>Lanjutkan</span>
-               </button>
+             ) : isQueued || isPacing ? (
+               <div className="inline-flex items-center gap-1">
+                 {isQueued && (
+                   // Start satuan: pesan ini saja yang dikirim, antrean lain
+                   // tetap dijeda. Guard anti-ban dan jeda aman tetap berlaku.
+                   <button
+                     type="button"
+                     disabled={isBusy}
+                     onClick={() => handleStartMessage(item.id)}
+                     className="inline-flex items-center gap-1 px-2 py-1 rounded bg-pine-wash/70 hover:bg-pine-wash border border-pine-line/70 text-pine text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                     title={queueStatus?.isPaused ? 'Kirim pesan ini saja; antrean lain tetap dijeda' : 'Kirim pesan ini lebih dulu'}
+                   >
+                     {isBusy ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+                     <span>Start</span>
+                   </button>
+                 )}
+                 <button
+                   type="button"
+                   disabled={isBusy}
+                   onClick={() => handleCancelMessage(item.id)}
+                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-clay-wash/60 hover:bg-clay-wash border border-clay-line/60 text-clay-deep text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                   title="Batalkan pesan ini; tidak akan dikirim"
+                 >
+                   <Square size={10} />
+                   <span>Stop</span>
+                 </button>
+               </div>
              ) : (
                <span className="text-[10px] text-ink-faint">-</span>
              )}
@@ -1294,6 +1391,22 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
 
  </div>
  )}
+
+ <ConfirmDialog
+   open={confirmStopAll}
+   title="Stop semua pesan?"
+   message={
+     <>
+       {waitingCount + (byStatus?.pacing ?? 0)} pesan di sesi <strong>{selectedSession?.name || selectedSessionId}</strong> yang
+       belum terkirim akan dibatalkan, termasuk balasan chatbot/inbox yang masih antre dan pesan yang sedang jeda aman.
+       Pesan yang sudah terkirim tidak terpengaruh. Pesan yang dibatalkan bisa dikirim lagi satu per satu lewat tombol Kirim Ulang.
+     </>
+   }
+   confirmLabel="Stop Semua"
+   busy={stoppingAll}
+   onConfirm={handleStopAll}
+   onCancel={() => setConfirmStopAll(false)}
+ />
 
  {/* Bulk Dispatch Modal */}
  {showBulkModal && (

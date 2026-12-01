@@ -196,6 +196,27 @@ export function updateMessageStatus(
 }
 
 
+/**
+ * Kembalikan pesan `pacing` ke `queued` karena antrean dijeda tepat sebelum
+ * pesan itu dikirim.
+ *
+ * `updateMessageStatus` menolak langkah ini (peringkat pacing > queued). Di sini
+ * mundurnya disengaja: pesan belum pernah keluar ke WhatsApp. Hanya baris yang
+ * masih `pacing` yang diubah, supaya status lain tidak ikut tertimpa.
+ */
+export function kembalikanKeAntrean(id: string): void {
+  const row = db.prepare('SELECT status, payload, session_id, user_id, wa_message_id, batch_id, recipient FROM messages WHERE id = ?').get(id) as any;
+  if (!row || row.status !== 'pacing') return;
+  let payload = row.payload;
+  try {
+    const obj = JSON.parse(row.payload);
+    obj.status = 'queued';
+    payload = JSON.stringify(obj);
+  } catch {}
+  db.prepare("UPDATE messages SET status = 'queued', payload = ? WHERE id = ? AND status = 'pacing'").run(payload, id);
+  beritahuPerubahanStatus(row, id, 'pacing', 'queued');
+}
+
 export function resetStuckMessages(): number {
   const res = db.prepare("UPDATE messages SET status = 'queued' WHERE status IN ('pacing', 'sending')").run() as any;
   return (res && res.changes) ? res.changes : 0;

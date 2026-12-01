@@ -311,10 +311,20 @@ export async function apiGetQueueStatus(sessionId: string) {
   return request('/sessions/' + sessionId + '/queue/status');
 }
 
-export async function apiPauseQueue(sessionId: string, reason?: string) {
+/// `semua: true` ikut menahan antrean prioritas (balasan chatbot & inbox),
+/// bukan hanya blast.
+export async function apiPauseQueue(sessionId: string, reason?: string, semua = false) {
   return request('/sessions/' + sessionId + '/queue/pause', {
     method: 'POST',
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, semua }),
+  });
+}
+
+/// Batalkan semua pesan yang belum terkirim di sesi ini. Tidak bisa dibatalkan.
+export async function apiClearQueue(sessionId: string, reason?: string, semua = false) {
+  return request('/sessions/' + sessionId + '/queue/clear', {
+    method: 'POST',
+    body: JSON.stringify({ reason, semua }),
   });
 }
 
@@ -425,6 +435,21 @@ export async function apiResetReplyRatioCooldown(sessionId: string, jid?: string
 export async function apiRetryMessage(messageId: string) {
   return request(`/messages/${messageId}/retry`, {
     method: 'POST',
+  });
+}
+
+/// Start satuan: kirim satu pesan yang masih antre sekarang, walau antreannya dijeda.
+export async function apiStartMessage(messageId: string) {
+  return request(`/messages/${messageId}/start`, {
+    method: 'POST',
+  });
+}
+
+/// Stop satuan: batalkan satu pesan yang belum terkirim.
+export async function apiCancelMessage(messageId: string, reason?: string) {
+  return request(`/messages/${messageId}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
   });
 }
 

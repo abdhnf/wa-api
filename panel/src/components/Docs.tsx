@@ -646,14 +646,14 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/sessions/:id/queue/pause',
-  desc: 'Jeda antrean pengiriman sesi. Parameter reason bersifat opsional.',
+  desc: 'Jeda antrean pengiriman sesi. reason opsional. Tanpa semua, hanya antrean blast yang ditahan; semua: true ikut menahan antrean prioritas (balasan chatbot & inbox). Pesan tertentu tetap bisa dikirim lewat /messages/:id/start.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/sessions/sess-mttrskn5/queue/pause \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  -H"Content-Type: application/json" \\\n
- -d '{"reason":"Menunggu konfirmasi klien"}' \\\n
+ -d '{"reason":"Menunggu konfirmasi klien","semua":true}' \\\n
  | jq .`,
-  body: '{\n"reason":"Menunggu konfirmasi klien"\n}',
+  body: '{\n"reason":"Menunggu konfirmasi klien",\n"semua": true\n}',
   response: '{"success": true,"paused": true,"reason":"Menunggu konfirmasi klien"}',
  },
  {
@@ -669,7 +669,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/sessions/:id/queue/clear',
-  desc: 'Kosongkan antrean pesan yang belum terkirim pada sesi ini.',
+  desc: 'Batalkan pesan blast yang belum terkirim pada sesi ini, termasuk yang sedang jeda aman. semua: true ikut membatalkan antrean prioritas. Tidak bisa dibatalkan.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/sessions/sess-mttrskn5/queue/clear \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -821,12 +821,32 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/messages/:id/retry',
-  desc: 'Kirim ulang pesan yang gagal berdasarkan messageId.',
+  desc: 'Masukkan kembali pesan yang gagal atau dibatalkan ke antrean. Pesan yang masih antre atau sudah terkirim ditolak (400) supaya tidak terkirim dua kali.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/messages/msg_abc123/retry \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"success": true,"message": {"id":"msg_abc123","status":"pending"}}',
+  response: '{"success": true,"message": {"id":"msg_abc123","status":"queued"}}',
+ },
+ {
+  method: 'POST',
+  path: '/messages/:id/start',
+  desc: 'Start satuan: kirim satu pesan yang masih antre sekarang, mendahului antrean. Berlaku walau antrean sesi atau batch-nya dijeda; pesan lain tetap tertahan. Guard anti-ban dan jeda aman tetap berlaku.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X POST ${API_BASE}/messages/msg_abc123/start \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"success": true,"antreanDijeda": true,"message": {"id":"msg_abc123","status":"queued"}}',
+ },
+ {
+  method: 'POST',
+  path: '/messages/:id/cancel',
+  desc: 'Stop satuan: batalkan satu pesan yang belum terkirim (queued atau pacing). Pesan yang sudah berstatus sending ke atas ditolak.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X POST ${API_BASE}/messages/msg_abc123/cancel \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ | jq .`,
+  response: '{"success": true,"message": {"id":"msg_abc123","status":"cancelled"}}',
  },
  {
   method: 'GET',

@@ -319,8 +319,12 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const tolak = tolakSesi(req.apiKeyUser, id);
     if (tolak) return reply.code(tolak.code).send(tolak.body);
-    const body = (req.body || {}) as { reason?: string };
-    const res = manager.pauseQueue(id, body.reason || 'Dijeda manual oleh pengguna');
+    // `semua: true` ikut menahan antrean prioritas (balasan chatbot & inbox).
+    const body = (req.body || {}) as { reason?: string; semua?: boolean };
+    const res = manager.pauseQueue(id, body.reason || 'Dijeda manual oleh pengguna', {
+      manual: true,
+      semua: body.semua === true,
+    });
     return reply.send(res);
   });
 
@@ -336,8 +340,8 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const tolak = tolakSesi(req.apiKeyUser, id);
     if (tolak) return reply.code(tolak.code).send(tolak.body);
-    const body = (req.body || {}) as { reason?: string; batchId?: string };
-    const res = manager.clearQueue(id, body.reason || 'Dibatalkan oleh pengguna', body.batchId);
+    const body = (req.body || {}) as { reason?: string; batchId?: string; semua?: boolean };
+    const res = manager.clearQueue(id, body.reason || 'Dibatalkan oleh pengguna', body.batchId, body.semua === true);
     return reply.send(res);
   });
 
