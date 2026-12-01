@@ -442,6 +442,16 @@ CREATE TABLE IF NOT EXISTS chatbot_optouts (
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (session_id, contact_phone)
 );
+
+-- Cache hasil cek "nomor terdaftar di WhatsApp" (onWhatsApp / USync).
+-- Tanpa cache, setiap pesan memicu satu pencarian nomor ke server WhatsApp;
+-- pencarian massal adalah pola scraping yang dilarang Messaging Guidelines.
+-- Global, bukan per sesi: terdaftar-tidaknya nomor adalah fakta tentang nomor.
+CREATE TABLE IF NOT EXISTS cek_nomor_wa (
+  nomor      TEXT PRIMARY KEY,
+  ada        INTEGER NOT NULL,
+  dicek_pada INTEGER NOT NULL
+);
 `);
 
 try {

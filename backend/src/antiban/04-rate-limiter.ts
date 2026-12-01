@@ -81,13 +81,26 @@ export class RateLimiter {
     this.cleanup(now);
     const contentHash = hashContent(normalizeContentForHash(content));
 
-    if (this.messages.filter(m => now - m.timestamp < MS.DAY).length >= this.cfg.maxPerDay) {
-      return { allowed: false, delayMs: -1, reason: 'Kuota batas harian sesi tercapai' };
+    // Kuota hari dan jam MENAHAN antrean (allowed: false + kapan boleh lagi).
+    // Dulu kuota jam dikembalikan sebagai jeda biasa, lalu jeda itu dipotong
+    // maksimal 60 detik oleh processQueue — sehingga setelah kuota jam habis
+    // pengiriman tetap jalan ±1 pesan/menit. Hanya batas per menit yang
+    // dibiarkan sebagai jeda pacing.
+    const dayMessages = this.messages.filter(m => now - m.timestamp < MS.DAY);
+    if (dayMessages.length >= this.cfg.maxPerDay) {
+      const oldest = Math.min(...dayMessages.map(m => m.timestamp));
+      return { allowed: false, delayMs: Math.max(MS.MIN, oldest + MS.DAY - now), reason: `Kuota harian sesi tercapai (${dayMessages.length}/${this.cfg.maxPerDay})` };
+    }
+
+    const hourMessages = this.messages.filter(m => now - m.timestamp < MS.HOUR);
+    if (hourMessages.length >= this.cfg.maxPerHour) {
+      const oldest = Math.min(...hourMessages.map(m => m.timestamp));
+      return { allowed: false, delayMs: Math.max(MS.MIN, oldest + MS.HOUR - now), reason: `Kuota per jam sesi tercapai (${hourMessages.length}/${this.cfg.maxPerHour})` };
     }
 
     const tracker = this.identicalCount.get(identicalKey(recipient, contentHash));
     if (tracker && now - tracker.firstSeen < 3_600_000 && tracker.count >= this.cfg.maxIdenticalMessages) {
-      return { allowed: false, delayMs: -1, reason: 'Pesan identik berulang ke penerima yang sama (anti-spam)' };
+      return { allowed: false, delayMs: Math.max(MS.MIN, tracker.firstSeen + MS.HOUR - now), reason: 'Pesan identik berulang ke penerima yang sama (anti-spam)' };
     }
 
     const d = this.getDelay(recipient, content);

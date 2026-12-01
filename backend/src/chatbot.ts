@@ -199,6 +199,15 @@ export async function kirimBalasan(params: {
   });
 }
 
+/**
+ * Penanda "sudah dibaca" untuk pesan yang akan dibalas bot. Disuntikkan dari
+ * luar seperti `enqueue`, supaya modul ini tidak bergantung pada engine.
+ */
+let penandaBaca: ((pesan: InboundMessage) => Promise<void>) | null = null;
+export function setPenandaBaca(fn: ((pesan: InboundMessage) => Promise<void>) | null): void {
+  penandaBaca = fn;
+}
+
 export interface HasilChatbot {
   /** `true` bila bot menangani pesan ini (membalas atau menandai opt-out). */
   ditangani: boolean;
@@ -253,6 +262,12 @@ export async function prosesChatbot(
       if (Number.isFinite(terakhir) && Date.now() - terakhir < flow.cooldownSeconds * 1000) {
         return { ditangani: false, alasan: 'masih dalam cooldown aturan' };
       }
+    }
+
+    if (penandaBaca) {
+      try {
+        await penandaBaca(pesan);
+      } catch {}
     }
 
     await kirimBalasan({

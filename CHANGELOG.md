@@ -5,6 +5,43 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — penguatan anti-ban (docs/rancangan-penguatan-antiban.md)
+
+Audit menemukan beberapa guard yang tampil aktif tetapi tidak menahan apa pun, dan
+faktor terpenting (jumlah penerima baru) belum punya guard.
+
+### Added
+
+- **Anggaran kontak baru** (`antiban/12-kontak-baru.ts`): batas penerima yang belum pernah
+  mengirim pesan, × faktor umur nomor × reputasi (rasio balasan 7 hari) × lonjakan blokir.
+  Balasan dalam 72 jam mengembalikan kredit. Menggantikan contact graph di jalur kirim.
+- **Jam kirim blast** per preset (`jamKirim`, zona `ANTIBAN_TZ`, default Asia/Jakarta).
+- Cache cek nomor 30 hari (tabel `cek_nomor_wa`); refresh jumlah blokir tiap 3 jam.
+- Field `optIn` pada `send-bulk`; status anti-ban memuat `kontakBaru` dan `jamKirim`.
+- Panel: kartu Anggaran Kontak Baru & Jam Kirim, centang opt-in di form blast, field kuota
+  harian / kontak baru / jam kirim di preset Custom.
+
+### Changed
+
+- Preset dikalibrasi ulang: jeda 10-60 detik, tanpa burst, 200/600/800 pesan per hari, kontak
+  baru 20/80/200, identik maksimal 2 per penerima. Warm-up 14 hari (×1,3 per hari).
+- `markOnlineOnConnect: false`; sesi tampil online hanya saat mengirim. Pesan yang dibalas
+  bot ditandai dibaca lebih dulu.
+- Blast (`send-bulk`) selalu antrean normal; `priority: 'high'` diabaikan.
+
+### Fixed
+
+- Warm-up kini menahan pengiriman (dulu hanya dicatat). Warm-up ulang setelah 72 jam tidak
+  aktif kini benar-benar terpicu, dimulai dari pertengahan.
+- Kuota per jam/hari menahan antrean sampai jendelanya lewat (dulu dipotong jadi jeda 60 detik).
+- Skor risiko `critical` menjeda blast sampai operator melanjutkan.
+- Balasan dari kontak `@lid` tercatat ke reply ratio dengan nomor yang benar; state lama
+  dimigrasi, entri grup/newsletter dibuang.
+- Kontak yang pernah mengirim pesan tetap bisa dihubungi saat timelock 463; error 475 dikenali.
+- Blast tidak lagi dikirim ke nomor yang sudah opt-out (STOP).
+- Gagal cek nomor tidak lagi dianggap "nomor ada".
+
+---
 ## [Unreleased] — kontrol antrean: jeda semua, start & stop satuan
 
 Tombol "Jeda Antrean" di Live Monitor hanya menahan antrean blast: balasan

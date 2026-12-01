@@ -151,7 +151,11 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
           mode: item.mode,
           to: item.to,
           batchId,
-          priority: data.priority,
+          // Blast tidak pernah masuk jalur prioritas: jalur itu (balasan chatbot
+          // dan operator) melewati semua guard anti-ban. Dulu klien bisa
+          // mengirim `priority: 'high'` di sini dan seluruh kampanye lolos guard.
+          priority: 'normal',
+          optIn: data.optIn === true,
           ...(item.mode === 'text'
             ? { text: item.text }
             : item.mode === 'media'

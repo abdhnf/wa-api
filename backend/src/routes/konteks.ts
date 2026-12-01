@@ -13,6 +13,7 @@ import { rateLimitHook, getClientIp } from '../security.js';
 import { insertApiLog, setStatusChangeListener, getSessionOwnerId } from '../db.js';
 import { saringParams } from '../audit-params.js';
 import { prosesPesanMasuk, setPengirimBalasan, setPenyelesaiLid } from '../inbound-pipeline.js';
+import { setPenandaBaca } from '../chatbot.js';
 import { pancarkanEvent } from '../webhook.js';
 
 /**
@@ -192,12 +193,15 @@ app.addHook('onResponse', async (req, reply) => {
 
 export const engine = new BaileysEngine([]);
 export const manager = new SessionManager(engine);
-engine.on463Callback = (sessionId) => manager.record463(sessionId);
+engine.on463Callback = (sessionId, kode) => manager.record463(sessionId, kode);
 engine.onTimelockUpdateCallback = (sessionId, data) => manager.handleTimelockUpdate(sessionId, data);
-engine.onBlocklistCallback = (sessionId, blockedCount) => manager.metrics.setBlockedContacts(sessionId, blockedCount);
+engine.onBlocklistCallback = (sessionId, blockedCount) => {
+  manager.metrics.setBlockedContacts(sessionId, blockedCount);
+  // Umpan balik negatif langsung: lonjakan blokir menghentikan kontak baru.
+  manager.catatJumlahBlokir(sessionId, blockedCount);
+};
 engine.onDisconnectCallback = (sessionId) => manager.onDisconnect(sessionId);
 engine.onReconnectCallback = (sessionId) => manager.onReconnect(sessionId);
-engine.onIncomingCallback = (sessionId, jid) => manager.onIncoming(sessionId, jid);
 // Pesan masuk utuh: disimpan ke inbox lebih dulu, lalu diteruskan ke chatbot
 // dan webhook. Didaftarkan di sini (bukan di engine) supaya urutan pemrosesan
 // dipegang satu tempat — lihat `inbound-pipeline.ts`.
@@ -213,8 +217,39 @@ engine.onInboundMessageCallback = (sessionId, msg, upsertType) => {
     manager.learnLidFromMessageKey(msg?.key);
   } catch {}
 
-  prosesPesanMasuk(sessionId, msg, upsertType);
+  const hasil = prosesPesanMasuk(sessionId, msg, upsertType);
+
+  // Anti-ban (reply ratio, kontak dikenal) memakai nomor hasil normalisasi
+  // inbox, bukan `remoteJid` mentah yang umumnya `@lid`. Hanya chat pribadi
+  // yang baru (`notify`, tersimpan) yang dihitung: grup, newsletter, dan
+  // riwayat sinkronisasi bukan balasan atas pesan kita.
+  if (hasil.pesan && hasil.pesan.chatType === 'private' && hasil.pesan.fromPhone) {
+    try {
+      manager.onIncoming(sessionId, hasil.pesan.fromPhone);
+    } catch {}
+  }
 };
+
+// Jumlah kontak yang memblokir hanya diambil engine saat koneksi dibuka, jadi
+// sesi yang tersambung berhari-hari tidak pernah memperbaruinya dan lonjakan
+// blokir tidak terlihat. Diperbarui tiap 3 jam, satu sesi per kali dengan jeda.
+const intervalBlokir = setInterval(async () => {
+  try {
+    for (const s of await engine.listSessions()) {
+      if (s.status !== 'connected') continue;
+      const daftar = await engine.fetchBlocklist(s.id);
+      if (Array.isArray(daftar)) {
+        const jumlah = daftar.filter(Boolean).length;
+        manager.metrics.setBlockedContacts(s.id, jumlah);
+        manager.catatJumlahBlokir(s.id, jumlah);
+      }
+      await new Promise((r) => setTimeout(r, 5_000 + Math.random() * 10_000));
+    }
+  } catch (err) {
+    console.warn('[blocklist] Gagal memperbarui jumlah blokir:', err);
+  }
+}, 3 * 3_600_000);
+intervalBlokir.unref();
 
 // Penyelesai LID untuk jalur inbox: tanya resolver yang sama dengan pengiriman,
 // supaya percakapan dari satu orang tidak terpecah jadi dua kontak.
@@ -258,6 +293,14 @@ engine.onSessionStatusCallback = (sessionId, status, reason) => {
 // Balasan chatbot dikirim lewat antrean yang sama dengan pesan lain, dengan
 // prioritas tinggi. Dengan begitu balasan bot tetap tercatat di `messages`,
 // tetap kena pacing anti-ban, dan tetap terlihat di panel.
+// Sebelum bot membalas, pesan masuknya ditandai dibaca setelah jeda acak:
+// urutan manusia adalah baca -> mengetik -> kirim (WAHA, "How to Avoid Blocking").
+setPenandaBaca(async (pesan) => {
+  if (!pesan.waMessageId) return;
+  await new Promise((r) => setTimeout(r, 1000 + Math.random() * 3000));
+  await engine.markRead(pesan.sessionId, pesan.fromJid, pesan.waMessageId);
+});
+
 setPengirimBalasan(async ({ sessionId, to, text, priority }) => {
   const owner = getSessionOwnerId(sessionId);
   return manager.enqueue({ sessionId, userId: owner, mode: 'text', to, text, priority });

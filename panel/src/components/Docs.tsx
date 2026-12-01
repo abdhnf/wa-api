@@ -682,12 +682,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  label: 'Anti-Ban Engine',
  category: 'api',
  icon: <Sliders size={15} />,
- intro: 'WhatsApp Gateway dilengkapi anti-ban engine 8 layer terintegrasi: WarmUp, Rate Limiter, Timelock 463, Circadian Rhythm, Reconnect Throttle, Recovery Phase, Reply Ratio, dan Contact Graph.',
+ intro: 'Anti-ban engine menahan antrean blast lewat: warm-up 14 hari, kuota menit/jam/hari, anggaran kontak baru (penerima yang belum pernah mengirim pesan, dipotong bila rasio balasan rendah atau ada lonjakan blokir), jam kirim, timelock 463/475, reply ratio, ban recovery, dan skor risiko critical. Balasan chatbot & inbox (antrean prioritas) hanya kena jeda mengetik. Lihat docs/rancangan-penguatan-antiban.md.',
  endpoints: [
  {
  method: 'GET',
  path: '/sessions/:id/antiban',
- desc: 'Ambil status detail dan telemetri 8 layer anti-ban untuk sesi tertentu.',
+ desc: 'Ambil status detail anti-ban sesi: warm-up, kuota, anggaran kontak baru (kontakBaru), jam kirim (jamKirim), timelock, reply ratio, dan skor risiko.',
  auth: 'JWT atau X-API-Key',
  curl: `curl -s ${API_BASE}/sessions/sess-mttrskn5/antiban \\\n -H"X-API-Key: ${getUserApiKey()}" | jq .`,
  response: '{"sessionId":"sess-mttrskn5","antiBan": {"warmup": {"day": 1,"todayLimit": 20,"todaySent": 3},"rateLimiter": {"lastMinute": 0,"lastHour": 3},"timelock": {"isActive": false},"circadianMultiplier": 1.02,"reconnectMultiplier": 1.0,"recovery": {"currentPhase":"normal"}}}',
@@ -722,7 +722,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/sessions/:id/contact-graph/batch/:batchId',
-  desc: 'Status approval Contact Graph Layer 8 untuk satu batch kampanye: jumlah nomor terdaftar dan yang sudah lolos handshake.',
+  desc: 'USANG: Contact Graph tidak lagi dipakai di jalur kirim (digantikan anggaran kontak baru). Endpoint dipertahankan untuk kompatibilitas.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET ${API_BASE}/sessions/sess-mttrskn5/contact-graph/batch/batch_promo_ramadhan_2026 \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -732,7 +732,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/sessions/:id/contact-graph/batch',
-  desc: 'Daftarkan nomor penerima ke whitelist Contact Graph untuk satu batch kampanye. Nomor otomatis dinormalisasi ke format JID.',
+  desc: 'USANG: whitelist Contact Graph tidak lagi memengaruhi pengiriman. Pakai optIn: true pada /messages/send-bulk untuk daftar penerima yang sudah memberi izin.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/sessions/sess-mttrskn5/contact-graph/batch \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -745,7 +745,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'DELETE',
   path: '/sessions/:id/contact-graph/batch/:batchId',
-  desc: 'Cabut seluruh whitelist Contact Graph untuk satu batch kampanye.',
+  desc: 'USANG: Contact Graph tidak lagi dipakai di jalur kirim. Endpoint dipertahankan untuk kompatibilitas.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X DELETE ${API_BASE}/sessions/sess-mttrskn5/contact-graph/batch/batch_promo_ramadhan_2026 \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -781,10 +781,10 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
  method: 'POST',
  path: '/messages/send-bulk',
-  desc: 'Kirim ke banyak penerima sekaligus (maks 500 per request). Tiap penerima boleh punya isi sendiri: teks, media, atau lokasi. batchId opsional dari klien supaya pause/resume/clear punya sasaran stabil; dryRun=true memvalidasi tanpa memasukkan ke antrean. Bentuk lama recipients[] + text tetap didukung.',
+  desc: 'Kirim ke banyak penerima sekaligus (maks 500 per request). Tiap penerima boleh punya isi sendiri: teks, media, atau lokasi. batchId opsional dari klien supaya pause/resume/clear punya sasaran stabil; dryRun=true memvalidasi tanpa memasukkan ke antrean. optIn=true menandai penerima sudah memberi izin (preset broadcast memberi anggaran kontak baru penuh hanya untuk batch opt-in). Blast selalu masuk antrean normal: priority high diabaikan karena jalur prioritas melewati guard anti-ban. Bentuk lama recipients[] + text tetap didukung.',
  auth: 'JWT atau X-API-Key',
  curl: `curl -s -X POST ${API_BASE}/messages/send-bulk \\\n -H"X-API-Key: ${getUserApiKey()}" \\\n -H"Content-Type: application/json" \\\n -d '{"sessionId":"auto","batchId":"camp_12","messages":[{"mode":"text","to":"6281234567890","text":"Halo Budi, promo khusus"},{"mode":"location","to":"6289876543210","latitude":-6.2,"longitude":106.8}]}' | jq .`,
- body: '{\n"sessionId":"auto",\n"batchId":"camp_12",\n"priority":"normal",\n"messages":[\n  {"mode":"text","to":"6281234567890","text":"Halo Budi, promo khusus"},\n  {"mode":"media","to":"6289876543210","mediaType":"image","mediaUrl":"https://example.com/foto.jpg","caption":"Untuk Siti"},\n  {"mode":"location","to":"628111222333","latitude":-6.2088,"longitude":106.8456,"name":"Kantor"}\n]\n}',
+ body: '{\n"sessionId":"auto",\n"batchId":"camp_12",\n"optIn": true,\n"messages":[\n  {"mode":"text","to":"6281234567890","text":"Halo Budi, promo khusus"},\n  {"mode":"media","to":"6289876543210","mediaType":"image","mediaUrl":"https://example.com/foto.jpg","caption":"Untuk Siti"},\n  {"mode":"location","to":"628111222333","latitude":-6.2088,"longitude":106.8456,"name":"Kantor"}\n]\n}',
  response: '{"batchId":"camp_12","totalQueued":2,"totalFailed":1,"messages":[{"id":"msg_a1b2c3","to":"6281234567890","status":"queued"}],"errors":[{"to":"628111222333","error":"Sesi WhatsApp belum terhubung"}]}',
  },
 

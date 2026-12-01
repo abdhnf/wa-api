@@ -225,7 +225,10 @@ export class BaileysEngine {
       printQRInTerminal: false,
       logger: pino({ level: process.env.LOG_LEVEL || 'silent' }),
       syncFullHistory: false,
-      markOnlineOnConnect: true,
+      // false: dengan true nomor selalu tampil "online" sepanjang socket hidup,
+      // pola yang tidak dimiliki pengguna manusia (Baileys #2553). Presence
+      // `available` dikirim SessionManager hanya saat sedang mengirim.
+      markOnlineOnConnect: false,
       generateHighQualityLinkPreview: true,
     });
 
@@ -242,11 +245,14 @@ export class BaileysEngine {
         console.log(`[messages.update] waId: ${waId}, statusVal:`, statusVal, 'stubs:', stubParams);
 
         // Cek apakah ada error penolakan server (misal 463 Reachout restriction atau ERROR status)
-        if (statusVal === 0 || statusVal === 'ERROR' || (Array.isArray(stubParams) && stubParams.includes('463'))) {
+        // 463 = reachout timelock, 475 = kuota kontak baru habis ("capped").
+        // Keduanya pembatasan kontak baru dari server, ditangani sama.
+        const kodeSanksi = Array.isArray(stubParams) ? (['463', '475'].find((k) => stubParams.includes(k)) ?? null) : null;
+        if (statusVal === 0 || statusVal === 'ERROR' || kodeSanksi) {
           const reason = Array.isArray(stubParams) ? stubParams.join(': ') : 'Gagal terkirim oleh server WhatsApp';
           updateMessageStatus(msg.id, 'failed', reason, undefined, updateObj.messageTimestamp);
-          if (Array.isArray(stubParams) && stubParams.includes('463')) {
-            this.on463Callback?.(msg.sessionId);
+          if (kodeSanksi) {
+            this.on463Callback?.(msg.sessionId, kodeSanksi);
           }
           continue;
         }
@@ -527,9 +533,6 @@ export class BaileysEngine {
     socket.ev.on('messages.upsert', (m) => {
       const upserted = m?.messages || [];
       for (const msg of upserted) {
-        if (!msg.key?.fromMe && msg.key?.remoteJid) {
-          this.onIncomingCallback?.(sessionId, msg.key.remoteJid);
-        }
         // Pelajari pasangan LID<->PN dari setiap key, termasuk pesan keluar:
         // key dari pesan kita sendiri juga membawa remoteJidAlt.
         if (msg.key) {
@@ -956,13 +959,15 @@ export class BaileysEngine {
       }
       return { exists: false };
     } catch (err: any) {
+      // Dulu error dianggap "nomor ada" lalu pesan tetap dikirim. Sekarang
+      // dilempar supaya pemanggil menahan pesan dan mencoba lagi.
       console.error(`[BaileysEngine] onWhatsApp error for ${phone}:`, err?.message || err);
-      return { exists: true };
+      throw new Error(`Cek nomor gagal: ${err?.message || err}`);
     }
   }
 
-  /** Callback saat server WA menandai reachout restricted (463) */
-  on463Callback: ((sessionId: string) => void) | null = null;
+  /** Callback saat server WA menandai reachout restricted (463) atau capped (475) */
+  on463Callback: ((sessionId: string, kode?: string) => void) | null = null;
   /** Callback saat jumlah kontak ter-block diperbarui (sinyal reputasi nomor). */
   onBlocklistCallback: ((sessionId: string, blockedCount: number) => void) | null = null;
   /** Callback saat server WA mengirim update timelock 463 dengan durasi asli */
@@ -992,14 +997,13 @@ export class BaileysEngine {
 
   onDisconnectCallback: ((sessionId: string) => void) | null = null;
   onReconnectCallback: ((sessionId: string) => void) | null = null;
-  onIncomingCallback: ((sessionId: string, jid: string) => void) | null = null;
 
   /**
-   * Pesan masuk utuh, untuk lapisan aplikasi (inbox, chatbot, webhook).
-   *
-   * Terpisah dari `onIncomingCallback` yang hanya membawa JID: callback itu
-   * dipakai metrik anti-ban dan sengaja tetap ringan, sementara di sini isi
-   * pesannya ikut diteruskan supaya bisa disimpan dan dijawab.
+   * Pesan masuk utuh, untuk lapisan aplikasi (inbox, chatbot, webhook) dan
+   * anti-ban. Dulu anti-ban punya callback sendiri yang hanya membawa
+   * `remoteJid` mentah: sejak Baileys 7 itu umumnya `@lid`, sehingga balasan
+   * tidak pernah cocok dengan JID nomor yang dipakai saat mengirim. Sekarang
+   * anti-ban memakai nomor hasil normalisasi inbox (lihat routes/konteks.ts).
    */
   onInboundMessageCallback: ((sessionId: string, msg: any, upsertType?: string) => void) | null = null;
 
@@ -1037,6 +1041,26 @@ export class BaileysEngine {
   }
 
   /** Emulasi presence manusia: composing (sedang mengetik), paused, atau available */
+  /** Presence global sesi: tampil online hanya saat sedang aktif mengirim. */
+  async setOnline(sessionId: string, online: boolean): Promise<void> {
+    const s = this.active.get(sessionId);
+    if (!s || !this.isReady(s)) return;
+    try {
+      await s.socket.sendPresenceUpdate(online ? 'available' : 'unavailable');
+    } catch {
+      // Presence kosmetik; kegagalannya tidak boleh menahan pengiriman.
+    }
+  }
+
+  /** Tandai satu pesan masuk sudah dibaca (centang biru di sisi pengirim). */
+  async markRead(sessionId: string, remoteJid: string, waMessageId: string): Promise<void> {
+    const s = this.active.get(sessionId);
+    if (!s || !this.isReady(s)) return;
+    try {
+      await s.socket.readMessages([{ remoteJid, id: waMessageId, fromMe: false }]);
+    } catch {}
+  }
+
   async sendPresence(sessionId: string, jid: string, presence: 'composing' | 'paused' | 'available'): Promise<void> {
     const s = this.active.get(sessionId);
     if (!s || !this.isReady(s)) return;

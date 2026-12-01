@@ -2,13 +2,13 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Activity, ShieldAlert, Zap, Pause, Play, RefreshCw,
   CheckCircle2, CheckCheck, Clock, AlertTriangle, Send, Sliders, Loader2,
-  FileText, Image as ImageIcon, MapPin, Users, XCircle, Square,
+  FileText, Image as ImageIcon, MapPin, Users, Square,
   ArrowUpRight, ShieldCheck, UserCheck, Radio, Sparkles, Settings2, HelpCircle, ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
-  Search, Info, Timer
+  Info, Timer
 } from 'lucide-react';
 import { type QueueItem, type Session, EMPTY_SESSIONS, EMPTY_QUEUE } from '../dummyData';
 import { MessageStatusBadge, JamStatus } from '../lib/messageStatus';
-import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiUpdateSessionProfile, apiGetBatchApproval, apiApproveBatchRecipients, apiRevokeBatchApproval } from '../api';
+import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiUpdateSessionProfile } from '../api';
 import { Toast } from './Toast';
 import { ConfirmDialog } from './ui/Modal';
 import { AutoRotateSettings } from './AutoRotateSettings';
@@ -44,6 +44,57 @@ export function classifyPauseReason(reason?: string): PauseInfo {
       title: 'Antrean dijeda',
       detail: 'Backend tidak menyertakan alasan. Buka log sesi untuk detailnya.',
       needsAction: true,
+    };
+  }
+
+  if (text.includes('risiko ban critical')) {
+    return {
+      kind: 'external',
+      title: 'Dihentikan: risiko ban tinggi',
+      detail:
+        'Skor risiko nomor ini mencapai critical (logout, error 403, atau pembatasan 463/475 berulang). ' +
+        'Tinjau kondisi nomor dulu. Menekan Lanjutkan berarti menerima risikonya selama 1 jam.',
+      needsAction: true,
+    };
+  }
+
+  if (text.includes('jam kirim')) {
+    return {
+      kind: 'auto',
+      title: 'Di luar jam kirim',
+      detail: 'Blast ditahan sampai jendela jam kirim preset dibuka. Balasan chatbot & inbox tetap berjalan.',
+      needsAction: false,
+    };
+  }
+
+  if (text.includes('warm-up')) {
+    return {
+      kind: 'auto',
+      title: 'Kuota warm-up tercapai',
+      detail: 'Nomor masih dalam masa warm-up. Antrean lanjut otomatis saat kuota hari berikutnya dibuka.',
+      needsAction: false,
+    };
+  }
+
+  if (text.includes('kontak baru') && text.includes('memblokir')) {
+    return {
+      kind: 'auto',
+      title: 'Kontak baru dihentikan 24 jam',
+      detail:
+        'Jumlah orang yang memblokir nomor ini naik tajam. Pengiriman ke penerima baru dihentikan 24 jam; ' +
+        'periksa isi dan daftar penerima kampanye sebelum melanjutkan.',
+      needsAction: false,
+    };
+  }
+
+  if (text.includes('kontak baru')) {
+    return {
+      kind: 'auto',
+      title: 'Anggaran kontak baru habis',
+      detail:
+        'Batas penerima yang belum pernah mengirim pesan ke nomor ini tercapai. Antrean lanjut otomatis ' +
+        'saat anggaran pulih; kontak yang membalas mengembalikan kuotanya.',
+      needsAction: false,
     };
   }
 
@@ -126,29 +177,10 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  const [bulkRecipientText, setBulkRecipientText] = useState('');
  const [bulkMessageText, setBulkMessageText] = useState('Pemberitahuan resmi: Server telah selesai diupdate ✅');
  const [showBulkModal, setShowBulkModal] = useState(false);
+ const [bulkOptIn, setBulkOptIn] = useState(false);
  const [loading, setLoading] = useState(true);
  const [sendingBulk, setSendingBulk] = useState(false);
  const [antiBanData, setAntiBanData] = useState<any>(null);
- // Whitelist penerima kampanye (contactGraph). Terikat pasangan (batchId, nomor).
- const [batchApprovalBatchId, setBatchApprovalBatchId] = useState('');
- const [batchApprovalData, setBatchApprovalData] = useState<{ batchId: string; count: number; recipients: string[] } | null>(null);
- const [batchApprovalInput, setBatchApprovalInput] = useState('');
- const [batchApprovalBusy, setBatchApprovalBusy] = useState(false);
- const [showContactGraphModal, setShowContactGraphModal] = useState(false);
- const [recipientSearchQuery, setRecipientSearchQuery] = useState('');
-
- const detectedCount = useMemo(() => {
-   if (!batchApprovalInput.trim()) return 0;
-   const parts = batchApprovalInput.split(/[\r\n,;\s]+/).filter((p) => p.replace(/\D/g, '').length >= 7);
-   return new Set(parts).size;
- }, [batchApprovalInput]);
-
- const filteredRecipients = useMemo(() => {
-   if (!batchApprovalData?.recipients) return [];
-   if (!recipientSearchQuery.trim()) return batchApprovalData.recipients;
-   const q = recipientSearchQuery.trim().toLowerCase();
-   return batchApprovalData.recipients.filter((jid) => jid.toLowerCase().includes(q));
- }, [batchApprovalData, recipientSearchQuery]);
  const [queueStatus, setQueueStatus] = useState<{ isPaused: boolean; pauseReason?: string; pauseAll?: boolean; pendingCount: number; priorityPendingCount?: number; vipPendingCount?: number; autoResumeInMs?: number | null; byStatus?: Record<string, number>; totalMessages?: number } | null>(null);
  const [pausingQueue, setPausingQueue] = useState(false);
  /** Terjemahan alasan jeda + apakah operator perlu bertindak. */
@@ -165,11 +197,16 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  // State Preset & Konfigurasi Anti-Ban Dinamis
  const [activePreset, setActivePreset] = useState<string>('balanced');
  const [customForm, setCustomForm] = useState({
- minDelaySec: 1.5,
- maxDelaySec: 5.0,
- maxPerMinute: 8,
- maxPerHour: 200,
- maxIdenticalMessages: 3,
+ minDelaySec: 10,
+ maxDelaySec: 30,
+ maxPerMinute: 4,
+ maxPerHour: 120,
+ maxPerDay: 600,
+ maxIdenticalMessages: 2,
+ kontakBaruPerHari: 80,
+ kontakBaruPerJam: 15,
+ jamMulai: 7,
+ jamSelesai: 21,
  replyRatioEnabled: true,
  minRatioPercent: 10,
  minMessagesBeforeEnforce: 5,
@@ -285,12 +322,18 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  if (ab.antiBan.currentConfig) {
  const rl = ab.antiBan.currentConfig.rateLimiter || {};
  const rr = ab.antiBan.currentConfig.replyRatio || {};
+ const kb = ab.antiBan.kontakBaru?.config || {};
  setCustomForm({
- minDelaySec: (rl.minDelayMs || 1500) / 1000,
- maxDelaySec: (rl.maxDelayMs || 5000) / 1000,
- maxPerMinute: rl.maxPerMinute || 8,
- maxPerHour: rl.maxPerHour || 200,
- maxIdenticalMessages: rl.maxIdenticalMessages || 3,
+ minDelaySec: (rl.minDelayMs || 10000) / 1000,
+ maxDelaySec: (rl.maxDelayMs || 30000) / 1000,
+ maxPerMinute: rl.maxPerMinute || 4,
+ maxPerHour: rl.maxPerHour || 120,
+ maxPerDay: rl.maxPerDay || 600,
+ maxIdenticalMessages: rl.maxIdenticalMessages || 2,
+ kontakBaruPerHari: kb.maxPerHari ?? 80,
+ kontakBaruPerJam: kb.maxPerJam ?? 15,
+ jamMulai: rl.jamKirim?.mulai ?? 7,
+ jamSelesai: rl.jamKirim?.selesai ?? 21,
  replyRatioEnabled: rr.enabled !== false,
  minRatioPercent: Math.round((rr.minRatio ?? 0.1) * 100),
  minMessagesBeforeEnforce: rr.minMessagesBeforeEnforce ?? 5,
@@ -401,7 +444,13 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  maxDelayMs: Math.round(Number(customForm.maxDelaySec) * 1000),
  maxPerMinute: Number(customForm.maxPerMinute),
  maxPerHour: Number(customForm.maxPerHour),
+ maxPerDay: Number(customForm.maxPerDay),
  maxIdenticalMessages: Number(customForm.maxIdenticalMessages),
+ jamKirim: { mulai: Number(customForm.jamMulai), selesai: Number(customForm.jamSelesai) },
+ },
+ kontakBaru: {
+ maxPerHari: Number(customForm.kontakBaruPerHari),
+ maxPerJam: Number(customForm.kontakBaruPerJam),
  },
  replyRatio: {
  enabled: Boolean(customForm.replyRatioEnabled),
@@ -422,82 +471,6 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  showToast(`Gagal simpan konfigurasi: ${err.message}`, 'error');
  } finally {
  setSavingAntiBan(false);
- }
- };
-
- // --- Whitelist penerima kampanye (contactGraph) ---
- const handleLoadBatchApproval = useCallback(async (batchId?: string) => {
- const bid = (batchId ?? batchApprovalBatchId).trim();
- if (!selectedSessionId || !bid) return;
- setBatchApprovalBusy(true);
- try {
- const res = await apiGetBatchApproval(selectedSessionId, bid);
- setBatchApprovalData({ batchId: res.batchId, count: res.count, recipients: res.recipients || [] });
- } catch (err: any) {
- showToast(`Gagal muat whitelist batch: ${err.message}`, 'error');
- } finally {
- setBatchApprovalBusy(false);
- }
- }, [selectedSessionId, batchApprovalBatchId]);
-
- const handleApproveBatch = async () => {
- const bid = batchApprovalBatchId.trim();
- if (!selectedSessionId || !bid) {
- showToast('Isi Session ID dan Batch ID terlebih dahulu.', 'error');
- return;
- }
- const recipients = batchApprovalInput
- .split(/[\s,;\n]+/)
- .map((s) => s.trim())
- .filter(Boolean);
- if (recipients.length === 0) {
- showToast('Masukkan minimal satu nomor penerima.', 'error');
- return;
- }
- setBatchApprovalBusy(true);
- try {
- const res = await apiApproveBatchRecipients(selectedSessionId, bid, recipients);
- setBatchApprovalData({ batchId: bid, count: res.total, recipients: [] });
- await handleLoadBatchApproval(bid);
- setBatchApprovalInput('');
- const skipped = Array.isArray(res.invalid) && res.invalid.length > 0
- ? ` (${res.invalid.length} nomor tidak valid dilewati)`
- : '';
- showToast(`${res.added} penerima didaftarkan untuk batch ini${skipped}`);
- } catch (err: any) {
- showToast(`Gagal daftarkan penerima: ${err.message}`, 'error');
- } finally {
- setBatchApprovalBusy(false);
- }
- };
-
- const handleRevokeBatchRecipient = async (jid: string) => {
- const bid = (batchApprovalData?.batchId || batchApprovalBatchId).trim();
- if (!selectedSessionId || !bid) return;
- setBatchApprovalBusy(true);
- try {
- await apiRevokeBatchApproval(selectedSessionId, bid, jid.replace(/@s\.whatsapp\.net$/, ''));
- await handleLoadBatchApproval(bid);
- showToast('Nomor dikeluarkan dari whitelist — wajib handshake lagi.');
- } catch (err: any) {
- showToast(`Gagal cabut nomor: ${err.message}`, 'error');
- } finally {
- setBatchApprovalBusy(false);
- }
- };
-
- const handleRevokeBatchAll = async () => {
- const bid = (batchApprovalData?.batchId || batchApprovalBatchId).trim();
- if (!selectedSessionId || !bid) return;
- setBatchApprovalBusy(true);
- try {
- const res = await apiRevokeBatchApproval(selectedSessionId, bid);
- setBatchApprovalData({ batchId: bid, count: 0, recipients: [] });
- showToast(`${res.removed} penerima dicabut dari whitelist batch ini.`);
- } catch (err: any) {
- showToast(`Gagal cabut batch: ${err.message}`, 'error');
- } finally {
- setBatchApprovalBusy(false);
  }
  };
 
@@ -598,6 +571,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  sessionId: selectedSessionId,
  recipients: lines.map(r => r.replace(/[^0-9]/g, '')),
  text: bulkMessageText,
+ optIn: bulkOptIn,
  });
  if (res?.totalQueued > 0) {
  setTimeout(fetchQueue, 1500);
@@ -857,7 +831,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  ? 'bg-sea-wash/60 text-sea-deep border border-sea-line/60 '
  : 'text-ink-muted hover:text-ink'
  }`}
- title="Keamanan Maksimum: Delay 3-8s, max 5/min, Reply Ratio 10% (nomor baru)"
+ title="Nomor baru / penting: jeda 20-60 detik, 200 pesan & 20 kontak baru per hari, kirim 08.00-20.00"
  >
  Strict
  </button>
@@ -870,7 +844,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  ? 'bg-pine-wash/60 text-pine-deep border border-pine-line/60 '
  : 'text-ink-muted hover:text-ink'
  }`}
- title="Standar CRM Interaktif: Delay 1.5-5s, max 8/min, Reply Ratio 10%"
+ title="CRM interaktif: jeda 10-30 detik, 600 pesan & 80 kontak baru per hari, kirim 07.00-21.00"
  >
  Balanced
  </button>
@@ -883,7 +857,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  ? 'bg-sea-wash/60 text-sea-deep border border-sea-line/60 '
  : 'text-ink-muted hover:text-ink'
  }`}
- title="Blast / Broadcast Notifikasi: Delay 2-5s, Reply Ratio Nonaktif (tidak kena cooldown)"
+ title="Pengumuman ke daftar opt-in: jeda 15-45 detik, 800 pesan & 200 kontak baru per hari (80 tanpa opt-in), kirim 07.00-21.00"
  >
  Broadcast
  </button>
@@ -925,7 +899,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  <div className="p-3 bg-surface-sunken border border-line rounded-md space-y-1 group relative">
  <div className="flex items-center justify-between">
  <span className="text-ink-muted text-[11px] font-medium flex items-center gap-1.5 flex-wrap">
-   <span>7-Day WarmUp</span>
+   <span>{antiBanData?.warmup?.totalDays || 14}-Day WarmUp</span>
    {antiBanData?.numberProfile === 'fresh' || selectedSession?.numberProfile === 'fresh' ? (
      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-honey-wash text-honey-deep border border-honey-line/60">
        🟡 Nomor Baru (Fresh)
@@ -940,15 +914,15 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  </div>
  <div className="font-mono text-pine font-semibold text-sm">
  {antiBanData?.warmup ? (
-   antiBanData.warmup.phase === 'graduated' || antiBanData?.numberProfile === 'mature'
-     ? 'Graduated (Uncapped ∞)'
-     : `Hari ke-${antiBanData.warmup.day}/7 (${antiBanData.warmup.todaySent}/${antiBanData.warmup.todayLimit})`
+   antiBanData.warmup.phase === 'graduated'
+     ? 'Lulus warm-up'
+     : `Hari ke-${antiBanData.warmup.day}/${antiBanData.warmup.totalDays} (${antiBanData.warmup.todaySent}/${antiBanData.warmup.todayLimit})`
  ) : 'Memuat...'}
  </div>
  <p className="text-[10px] text-ink-faint leading-relaxed">
- {antiBanData?.numberProfile === 'mature' || antiBanData?.warmup?.phase === 'graduated'
-   ? 'Nomor matang / mature. Batas kuota warm-up dinonaktifkan (siap broadcast volume penuh).'
-   : 'Membatasi volume kirim secara bertahap di 7 hari awal agar nomor baru tidak langsung kena banned.'}
+ {antiBanData?.warmup?.phase === 'graduated'
+   ? 'Warm-up selesai. Batas harian mengikuti preset; tidak aktif 72 jam memicu warm-up ulang dari pertengahan.'
+   : 'Kuota harian naik bertahap dan benar-benar menahan antrean. Hari 1-2 hanya untuk kontak yang pernah mengirim pesan.'}
  </p>
  </div>
 
@@ -960,11 +934,11 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  </div>
  <div className="text-pine font-semibold font-mono text-sm">
  {antiBanData?.rateLimiter
- ? `${antiBanData.rateLimiter.lastMinute}/${antiBanData?.currentConfig?.rateLimiter?.maxPerMinute || 8} mnt • ${antiBanData.rateLimiter.lastHour}/${antiBanData?.currentConfig?.rateLimiter?.maxPerHour || 200} jam`
+ ? `${antiBanData.rateLimiter.lastHour}/${antiBanData?.currentConfig?.rateLimiter?.maxPerHour ?? '-'} jam • ${antiBanData.rateLimiter.lastDay}/${antiBanData?.currentConfig?.rateLimiter?.maxPerDay ?? '-'} hari`
  : 'Memuat...'}
  </div>
  <p className="text-[10px] text-ink-faint leading-relaxed">
- Pacing Gaussian jitter antar-pesan ({((antiBanData?.currentConfig?.rateLimiter?.minDelayMs || 1500) / 1000).toFixed(1)}s - {((antiBanData?.currentConfig?.rateLimiter?.maxDelayMs || 5000) / 1000).toFixed(1)}s) serta blokir pesan identik berturut-turut.
+ Jeda acak antar-pesan ({((antiBanData?.currentConfig?.rateLimiter?.minDelayMs || 10000) / 1000).toFixed(0)}-{((antiBanData?.currentConfig?.rateLimiter?.maxDelayMs || 30000) / 1000).toFixed(0)} detik). Kuota jam & hari yang habis menahan antrean sampai jendela waktunya lewat.
  </p>
  </div>
 
@@ -1010,7 +984,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  {antiBanData?.timelock?.isActive ? 'TIMELOCKED (Blok Baru)' : 'Normal (Bebas 463)'}
  </div>
  <p className="text-[10px] text-ink-faint leading-relaxed">
- Perlindungan error 463 dari server WhatsApp. Kontak baru dibekukan sementara, kontak lama tetap diizinkan berkirim pesan.
+ Perlindungan error 463/475 dari server WhatsApp. Kontak baru dibekukan sementara; kontak yang pernah mengirim pesan tetap bisa dihubungi.
  </p>
  </div>
 
@@ -1050,57 +1024,68 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  </p>
  </div>
 
- {/* 8. Contact Graph Warmer */}
- <div className="p-3 bg-surface-sunken border border-line rounded-md space-y-2">
+ {/* 8. Anggaran Kontak Baru — menggantikan Contact Graph */}
+ <div className="p-3 bg-surface-sunken border border-line rounded-md space-y-1.5 sm:col-span-2">
  <div className="flex items-center justify-between">
- <span className="text-ink-muted text-[11px] font-medium">Contact Graph</span>
+ <span className="text-ink-muted text-[11px] font-medium">Anggaran Kontak Baru</span>
  <span className="text-[10px] text-clay font-mono">Layer 8</span>
  </div>
- <div className="flex items-center justify-between gap-2">
- <span className={`font-semibold font-mono text-sm ${antiBanData?.currentConfig?.contactGraph?.enabled ? 'text-pine' : 'text-ink-muted'}`}>
- {antiBanData?.currentConfig?.contactGraph?.enabled ? 'AKTIF' : 'NONAKTIF'}
+ {antiBanData?.kontakBaru ? (
+ <>
+ <div className={`font-semibold font-mono text-sm ${antiBanData.kontakBaru.anggaranHari === 0 ? 'text-honey' : 'text-pine'}`}>
+ {antiBanData.kontakBaru.terpakaiHari}/{antiBanData.kontakBaru.anggaranHari} per 24 jam • {antiBanData.kontakBaru.terpakaiJam}/{antiBanData.kontakBaru.anggaranJam} per jam
+ </div>
+ <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] font-mono text-ink-muted">
+ <span>Umur nomor: ×{Number(antiBanData.kontakBaru.faktor?.umur ?? 1).toFixed(2)}</span>
+ <span>Reputasi: ×{Number(antiBanData.kontakBaru.faktor?.reputasi ?? 1).toFixed(2)}</span>
+ <span>
+ Balasan 7 hari:{' '}
+ {antiBanData.kontakBaru.faktor?.rasioBalasan == null
+ ? '-'
+ : `${Math.round(antiBanData.kontakBaru.faktor.rasioBalasan * 100)}% dari ${antiBanData.kontakBaru.faktor.sampel}`}
  </span>
- <span className="text-[10px] text-ink-faint font-mono">
- {antiBanData?.contactGraph
- ? `${antiBanData.contactGraph.knownContacts ?? 0} known • ${antiBanData.contactGraph.pendingHandshakes ?? 0} pending`
- : '0 known • 0 pending'}
+ <span>Kontak dikenal: {antiBanData.kontakBaru.kontakDikenal}</span>
+ <span className={antiBanData.kontakBaru.kenaikanBlokir24Jam > 0 ? 'text-honey' : ''}>Blokir baru 24 jam: +{antiBanData.kontakBaru.kenaikanBlokir24Jam}</span>
+ <span className={(antiBanData.kontakBaru.sanksi7Hari?.['463'] || 0) + (antiBanData.kontakBaru.sanksi7Hari?.['475'] || 0) > 0 ? 'text-honey' : ''}>
+ 463/475 (7 hari): {antiBanData.kontakBaru.sanksi7Hari?.['463'] || 0}/{antiBanData.kontakBaru.sanksi7Hari?.['475'] || 0}
  </span>
  </div>
-
- {/* Peringatan kontekstual: kondisi paling berbahaya adalah guard menyala tanpa
-     whitelist, karena setiap penerima kampanye akan tertahan handshake. */}
- {antiBanData?.currentConfig?.contactGraph?.enabled && antiBanData?.currentConfig?.contactGraph?.batchWhitelist === false && (
+ {(antiBanData.kontakBaru.faktor?.peringatan || antiBanData.kontakBaru.blokirStopSampai) && (
  <div className="flex items-start gap-1.5 text-[10px] text-honey leading-relaxed">
  <AlertTriangle size={11} className="mt-0.5 shrink-0" />
- <span>Whitelist penerima nonaktif — setiap penerima blast akan tertahan handshake.</span>
- </div>
- )}
-
- {/* Ringkasan status whitelist batch */}
- <div className="flex items-center justify-between text-[10px] pt-1.5 border-t border-line font-mono">
- <span className="text-ink-faint">Batch Whitelist:</span>
- <span className={Array.isArray(antiBanData?.contactGraph?.batchApprovals) && antiBanData.contactGraph.batchApprovals.length > 0 ? 'text-pine font-semibold' : 'text-ink-muted'}>
- {Array.isArray(antiBanData?.contactGraph?.batchApprovals) && antiBanData.contactGraph.batchApprovals.length > 0
- ? `${antiBanData.contactGraph.batchApprovals.length} kampanye (${antiBanData.contactGraph.batchApprovals.reduce((s: number, b: any) => s + (b.count || 0), 0)} no)`
- : 'Belum ada'}
+ <span>
+ {antiBanData.kontakBaru.blokirStopSampai
+ ? `Kontak baru dihentikan sampai ${new Date(antiBanData.kontakBaru.blokirStopSampai).toLocaleString('id-ID')} karena lonjakan blokir.`
+ : antiBanData.kontakBaru.faktor.peringatan}
  </span>
  </div>
-
- <p className="text-[10px] text-ink-faint leading-relaxed">
- Pemanasan grafik jejaring sosial WhatsApp: interaksi bertahap di grup sebelum mengirim pesan langsung ke anggota yang belum saling simpan kontak.
- </p>
-
- {/* Tombol kelola whitelist via Dedicated Modal (mencegah layout memanjang ke bawah) */}
- {isAdmin && (
- <button
- type="button"
- onClick={() => setShowContactGraphModal(true)}
- className="w-full mt-1 py-1.5 px-2 rounded border border-line bg-surface hover:bg-surface-sunken hover:border-pine text-[10px] font-medium text-ink flex items-center justify-center gap-1.5 transition-colors"
- >
- <ShieldCheck size={12} className="text-pine" />
- <span>Kelola Whitelist Penerima...</span>
- </button>
  )}
+ </>
+ ) : (
+ <div className="font-mono text-sm text-ink-muted">Memuat...</div>
+ )}
+ <p className="text-[10px] text-ink-faint leading-relaxed">
+ Membatasi jumlah penerima yang belum pernah mengirim pesan ke nomor ini — faktor yang paling diperhatikan WhatsApp.
+ Anggaran mengecil untuk nomor muda, rasio balasan rendah, atau lonjakan blokir. Kontak yang membalas dalam 72 jam mengembalikan kuotanya.
+ {antiBanData?.kontakBaru?.batasTanpaOptIn && ` Batch tanpa centang opt-in dibatasi ${antiBanData.kontakBaru.batasTanpaOptIn.maxPerHari}/hari.`}
+ </p>
+ </div>
+
+ {/* 9. Jam Kirim Blast */}
+ <div className="p-3 bg-surface-sunken border border-line rounded-md space-y-1">
+ <div className="flex items-center justify-between">
+ <span className="text-ink-muted text-[11px] font-medium">Jam Kirim Blast</span>
+ <span className="text-[10px] text-sea font-mono">Layer 9</span>
+ </div>
+ <div className={`font-semibold font-mono text-sm ${antiBanData?.jamKirim?.msSampaiBuka > 0 ? 'text-honey' : 'text-pine'}`}>
+ {antiBanData?.jamKirim?.jendela
+ ? `${String(antiBanData.jamKirim.jendela.mulai).padStart(2, '0')}.00–${String(antiBanData.jamKirim.jendela.selesai).padStart(2, '0')}.00`
+ : 'Tanpa batas jam'}
+ {antiBanData?.jamKirim?.msSampaiBuka > 0 && ' (tutup)'}
+ </div>
+ <p className="text-[10px] text-ink-faint leading-relaxed">
+ Blast di luar jendela ditahan dan lanjut otomatis saat jendela dibuka ({antiBanData?.jamKirim?.zona || 'Asia/Jakarta'}). Balasan chatbot & inbox tidak terkena.
+ </p>
  </div>
  </div>
  </div>
@@ -1463,6 +1448,14 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  />
  </div>
 
+ <label className="flex items-start gap-2 text-[11px] text-ink-soft cursor-pointer">
+ <input type="checkbox" checked={bulkOptIn} onChange={e => setBulkOptIn(e.target.checked)} className="mt-0.5 accent-pine" />
+ <span>
+ <strong>'''+OPTIN_LABEL+'''</strong> — mereka mendaftar atau meminta dihubungi nomor ini.
+ Tanpa centang, preset broadcast memakai batas kontak baru yang lebih kecil.
+ </span>
+ </label>
+
  <button
  onClick={handleEnqueueBulk}
  disabled={sendingBulk || !bulkRecipientText.trim()}
@@ -1562,6 +1555,74 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  </div>
  </div>
 
+ {/* Seksi Kontak Baru & Jam Kirim */}
+ <div className="bg-surface-sunken border border-line/80 rounded-md p-4 space-y-3">
+ <span className="font-semibold text-ink">Kuota Harian, Kontak Baru & Jam Kirim</span>
+ <div className="grid grid-cols-2 gap-3">
+ <div>
+ <label className="block text-ink-muted mb-1">Max Pesan / Hari</label>
+ <input
+ type="number"
+ min="10"
+ max="5000"
+ value={customForm.maxPerDay}
+ onChange={(e) => setCustomForm({ ...customForm, maxPerDay: parseInt(e.target.value, 10) || 0 })}
+ className="w-full bg-surface border border-line rounded-lg px-2.5 py-1.5 text-ink font-mono focus:border-pine focus:outline-none"
+ />
+ <span className="text-[10px] text-ink-faint">Total pesan blast per 24 jam</span>
+ </div>
+ <div>
+ <label className="block text-ink-muted mb-1">Kontak Baru / Hari</label>
+ <input
+ type="number"
+ min="0"
+ max="1000"
+ value={customForm.kontakBaruPerHari}
+ onChange={(e) => setCustomForm({ ...customForm, kontakBaruPerHari: parseInt(e.target.value, 10) || 0 })}
+ className="w-full bg-surface border border-line rounded-lg px-2.5 py-1.5 text-ink font-mono focus:border-pine focus:outline-none"
+ />
+ <span className="text-[10px] text-ink-faint">Penerima yang belum pernah mengirim pesan</span>
+ </div>
+ <div>
+ <label className="block text-ink-muted mb-1">Kontak Baru / Jam</label>
+ <input
+ type="number"
+ min="0"
+ max="200"
+ value={customForm.kontakBaruPerJam}
+ onChange={(e) => setCustomForm({ ...customForm, kontakBaruPerJam: parseInt(e.target.value, 10) || 0 })}
+ className="w-full bg-surface border border-line rounded-lg px-2.5 py-1.5 text-ink font-mono focus:border-pine focus:outline-none"
+ />
+ <span className="text-[10px] text-ink-faint">Dikali faktor umur & reputasi</span>
+ </div>
+ <div />
+ <div>
+ <label className="block text-ink-muted mb-1">Jam Kirim Mulai</label>
+ <input
+ type="number"
+ min="0"
+ max="23"
+ value={customForm.jamMulai}
+ onChange={(e) => setCustomForm({ ...customForm, jamMulai: parseInt(e.target.value, 10) || 0 })}
+ className="w-full bg-surface border border-line rounded-lg px-2.5 py-1.5 text-ink font-mono focus:border-pine focus:outline-none"
+ />
+ <span className="text-[10px] text-ink-faint">Jam lokal (WIB), inklusif</span>
+ </div>
+ <div>
+ <label className="block text-ink-muted mb-1">Jam Kirim Selesai</label>
+ <input
+ type="number"
+ min="0"
+ max="24"
+ value={customForm.jamSelesai}
+ onChange={(e) => setCustomForm({ ...customForm, jamSelesai: parseInt(e.target.value, 10) || 0 })}
+ className="w-full bg-surface border border-line rounded-lg px-2.5 py-1.5 text-ink font-mono focus:border-pine focus:outline-none"
+ />
+ <span className="text-[10px] text-ink-faint">Eksklusif; sama dengan mulai = tanpa batas</span>
+ </div>
+ </div>
+ </div>
+
  {/* Seksi Reply Ratio Guard */}
  <div className="bg-surface-sunken border border-line/80 rounded-md p-4 space-y-3">
  <div className="flex items-center justify-between border-b border-line pb-2">
@@ -1640,238 +1701,6 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
  </div>
  </form>
  </div>
- </div>
- )}
-
- {/* Modal Dedicated: Whitelist Penerima Contact Graph */}
- {showContactGraphModal && (
- <div 
-   className="fixed inset-0 z-50 bg-ink/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
-   onClick={(e) => {
-     if (e.target === e.currentTarget) setShowContactGraphModal(false);
-   }}
- >
-   <div className="bg-surface border border-line rounded-lg shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-     {/* Modal Header */}
-     <div className="p-4 border-b border-line flex items-center justify-between gap-3 bg-surface-sunken/40">
-       <div className="flex items-center gap-2.5">
-         <div className="p-1.5 rounded-md bg-pine/10 border border-pine/20 text-pine">
-           <ShieldCheck size={20} />
-         </div>
-         <div>
-           <h3 className="text-sm font-bold text-ink flex items-center gap-2">
-             Whitelist Penerima Contact Graph
-           </h3>
-           <p className="text-[11px] text-ink-muted mt-0.5">
-             Sesi: <span className="font-semibold text-ink">{selectedSession?.name || selectedSessionId || 'Semua Sesi'}</span> • Lewati handshake anti-ban per batch kampanye
-           </p>
-         </div>
-       </div>
-       <button
-         type="button"
-         onClick={() => setShowContactGraphModal(false)}
-         className="text-ink-muted hover:text-ink p-1.5 rounded-md hover:bg-surface-sunken transition-colors"
-         title="Tutup (Esc)"
-       >
-         ✕
-       </button>
-     </div>
-
-     {/* Modal Body */}
-     <div className="p-4 overflow-y-auto space-y-4 flex-1">
-       {/* Quick Batch Selector / Kampanye Aktif */}
-       {Array.isArray(antiBanData?.contactGraph?.batchApprovals) && antiBanData.contactGraph.batchApprovals.length > 0 && (
-         <div className="p-3 bg-surface-sunken/60 border border-line rounded-md space-y-2">
-           <div className="flex items-center justify-between">
-             <span className="text-[10px] text-ink-faint font-semibold uppercase tracking-wider">
-               Kampanye Terdaftar dengan Whitelist ({antiBanData.contactGraph.batchApprovals.length})
-             </span>
-             <span className="text-[10px] text-pine font-mono font-medium">
-               {antiBanData.contactGraph.batchApprovals.reduce((s: number, b: any) => s + (b.count || 0), 0)} total nomor
-             </span>
-           </div>
-           <div className="flex flex-wrap gap-1.5">
-             {antiBanData.contactGraph.batchApprovals.map((b: any) => (
-               <button
-                 key={b.batchId}
-                 type="button"
-                 onClick={() => {
-                   setBatchApprovalBatchId(b.batchId);
-                   handleLoadBatchApproval(b.batchId);
-                 }}
-                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono border transition-all ${
-                   batchApprovalBatchId === b.batchId
-                     ? 'bg-pine text-surface border-pine font-semibold shadow-sm'
-                     : 'bg-surface border-line text-ink hover:border-pine'
-                 }`}
-               >
-                 <span className="truncate max-w-[150px]">{b.batchId}</span>
-                 <span className={`text-[10px] px-1.5 py-0.2 rounded font-sans ${
-                   batchApprovalBatchId === b.batchId ? 'bg-surface/25 text-surface' : 'bg-surface-sunken text-pine'
-                 }`}>
-                   {b.count} no
-                 </span>
-               </button>
-             ))}
-           </div>
-         </div>
-       )}
-
-       {/* Input Batch ID & Action */}
-       <div className="space-y-1.5">
-         <label className="text-xs font-semibold text-ink flex items-center justify-between">
-           <span>Target Batch ID</span>
-           <span className="text-[10px] text-ink-faint font-normal font-sans">
-             ID kampanye pengiriman blast
-           </span>
-         </label>
-         <div className="flex gap-2">
-           <input
-             type="text"
-             value={batchApprovalBatchId}
-             onChange={(e) => setBatchApprovalBatchId(e.target.value)}
-             placeholder="Masukkan Batch ID (contoh: batch_178959... atau cmp_broadcast)"
-             className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono bg-surface border border-line rounded-md text-ink placeholder:text-ink-faint focus:outline-none focus:border-pine"
-           />
-           <button
-             type="button"
-             onClick={() => handleLoadBatchApproval()}
-             disabled={batchApprovalBusy || !batchApprovalBatchId.trim()}
-             className="px-3 py-1.5 text-xs font-medium rounded-md border border-line text-ink bg-surface hover:bg-surface-sunken hover:border-pine transition-colors disabled:opacity-40 flex items-center gap-1.5 shrink-0"
-           >
-             {batchApprovalBusy ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-             <span>Muat Nomor</span>
-           </button>
-         </div>
-       </div>
-
-       {/* Form Input Nomor Whitelist Baru */}
-       <div className="p-3.5 border border-line rounded-md bg-surface-sunken/30 space-y-2.5">
-         <div className="flex items-center justify-between">
-           <label className="text-xs font-semibold text-ink">
-             Daftarkan Nomor Penerima Baru
-           </label>
-           {detectedCount > 0 && (
-             <span className="text-[11px] text-pine font-medium font-mono">
-               {detectedCount} nomor terdeteksi
-             </span>
-           )}
-         </div>
-         <textarea
-           value={batchApprovalInput}
-           onChange={(e) => setBatchApprovalInput(e.target.value)}
-           rows={3}
-           placeholder="628111111111, 628122222222&#10;(pisahkan dengan koma, spasi, atau baris baru)"
-           className="w-full px-3 py-2 text-xs font-mono bg-surface border border-line rounded-md text-ink placeholder:text-ink-faint focus:outline-none focus:border-pine resize-y"
-         />
-         <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-           <button
-             type="button"
-             onClick={handleApproveBatch}
-             disabled={batchApprovalBusy || !batchApprovalBatchId.trim() || !batchApprovalInput.trim()}
-             className="px-3.5 py-1.5 text-xs rounded-md bg-pine text-surface font-semibold hover:opacity-90 transition-opacity disabled:opacity-40 flex items-center gap-1.5 shadow-sm"
-           >
-             <CheckCircle2 size={13} />
-             <span>Daftarkan ke Whitelist</span>
-           </button>
-
-           {batchApprovalData && batchApprovalData.count > 0 && (
-             <button
-               type="button"
-               onClick={handleRevokeBatchAll}
-               disabled={batchApprovalBusy}
-               className="px-3 py-1.5 text-xs rounded-md border border-line text-ink-muted hover:text-rose-500 hover:border-rose-500/40 hover:bg-rose-500/5 transition-colors disabled:opacity-40 flex items-center gap-1.5 ml-auto"
-             >
-               <XCircle size={13} />
-               <span>Cabut Seluruh Whitelist Batch Ini</span>
-             </button>
-           )}
-         </div>
-       </div>
-
-       {/* Daftar Nomor Penerima yang Di-whitelist */}
-       {batchApprovalData && (
-         <div className="space-y-2.5 border-t border-line pt-3.5">
-           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-             <div className="flex items-center gap-2">
-               <span className="text-xs font-bold text-ink">
-                 Daftar Nomor Terdaftar:
-               </span>
-               <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-pine/10 text-pine border border-pine/20">
-                 {batchApprovalData.count} penerima
-               </span>
-             </div>
-
-             {/* Filter / Search Input */}
-             {batchApprovalData.count > 0 && (
-               <div className="relative w-full sm:w-56">
-                 <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
-                 <input
-                   type="text"
-                   value={recipientSearchQuery}
-                   onChange={(e) => setRecipientSearchQuery(e.target.value)}
-                   placeholder="Cari nomor telepon..."
-                   className="w-full pl-8 pr-2.5 py-1 text-xs font-mono bg-surface border border-line rounded-md text-ink placeholder:text-ink-faint focus:outline-none focus:border-pine"
-                 />
-               </div>
-             )}
-           </div>
-
-           {batchApprovalData.count === 0 ? (
-             <div className="py-6 text-center text-xs text-ink-faint bg-surface-sunken/40 rounded-md border border-line">
-               Belum ada nomor penerima yang didaftarkan pada batch <span className="font-mono text-ink-muted font-medium">{batchApprovalData.batchId}</span>.
-             </div>
-           ) : (
-             <div className="max-h-56 overflow-y-auto border border-line rounded-md bg-surface p-2 divide-y divide-line/60">
-               {filteredRecipients.length === 0 ? (
-                 <div className="py-5 text-center text-xs text-ink-faint">
-                   Tidak ada nomor yang cocok dengan &quot;{recipientSearchQuery}&quot;
-                 </div>
-               ) : (
-                 filteredRecipients.map((jid) => {
-                   const phone = jid.replace(/@s\.whatsapp\.net$/, '');
-                   return (
-                     <div key={jid} className="py-1.5 px-2.5 flex items-center justify-between text-xs font-mono hover:bg-surface-sunken/50 rounded transition-colors">
-                       <div className="flex items-center gap-2.5">
-                         <span className="text-pine font-medium">+{phone}</span>
-                         <span className="text-[10px] text-ink-faint font-sans px-1.5 py-0.5 bg-surface-sunken rounded border border-line">
-                           Bypass Handshake
-                         </span>
-                       </div>
-                       <button
-                         type="button"
-                         onClick={() => handleRevokeBatchRecipient(jid)}
-                         disabled={batchApprovalBusy}
-                         className="text-ink-faint hover:text-rose-500 p-1 rounded hover:bg-rose-500/10 transition-colors disabled:opacity-40 flex items-center gap-1 text-[11px]"
-                         title="Keluarkan nomor ini dari whitelist"
-                       >
-                         <XCircle size={13} />
-                         <span className="text-[10px] font-sans">Cabut</span>
-                       </button>
-                     </div>
-                   );
-                 })
-               )}
-             </div>
-           )}
-         </div>
-       )}
-     </div>
-
-     {/* Modal Footer */}
-     <div className="p-3 sm:px-4 bg-surface-sunken/60 border-t border-line flex items-center justify-between text-[11px] text-ink-faint">
-       <span className="hidden sm:inline">
-         Penerima yang di-whitelist lolos handshake Contact Graph khusus pada batch ini.
-       </span>
-       <button
-         type="button"
-         onClick={() => setShowContactGraphModal(false)}
-         className="ml-auto px-4 py-1.5 rounded-md border border-line bg-surface text-ink hover:bg-surface-sunken font-medium transition-colors text-xs"
-       >
-         Tutup
-       </button>
-     </div>
-   </div>
  </div>
  )}
 

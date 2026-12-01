@@ -35,7 +35,8 @@ export type HealthEventType =
   | 'loggedOut'
   | 'messageFailed'
   | 'reconnect'
-  | 'reachoutTimelocked';
+  | 'reachoutTimelocked'
+  | 'blocklistJump';
 
 export interface HealthStatus {
   risk: BanRiskLevel;
@@ -124,6 +125,16 @@ export class HealthMonitor {
   }
 
   /**
+   * Lonjakan jumlah kontak yang memblokir sesi ini. Whitepaper WhatsApp menyebut
+   * blokir dan laporan sebagai umpan balik negatif yang langsung dievaluasi.
+   */
+  recordBlocklistJump(kenaikan: number): void {
+    this.events.push({ type: 'blocklistJump', timestamp: Date.now(), detail: String(kenaikan) });
+    this.lastBadEventTime = Date.now();
+    this.checkAndNotify();
+  }
+
+  /**
    * Tanam skor awal dari nilai yang tersimpan di DB.
    * Dipakai saat rehydrate setelah restart: tanpa ini, skor risiko kembali 0
    * tiap proses dijalankan ulang, dan riwayat peringatan hilang.
@@ -149,6 +160,9 @@ export class HealthMonitor {
     const loggedOut = hour.filter(e => e.type === 'loggedOut').length;
     const failedMessages = hour.filter(e => e.type === 'messageFailed').length;
     const timelocked = hour.filter(e => e.type === 'reachoutTimelocked').length;
+    // Lonjakan blokir dihitung dalam 24 jam: sinyalnya lambat terkumpul, dan
+    // jendela 1 jam akan membuatnya hilang sebelum sempat terlihat.
+    const blocklistJumps = this.events.filter(e => e.type === 'blocklistJump' && now - e.timestamp < 86_400_000).length;
 
     let score = 0;
     const reasons: string[] = [];
@@ -163,7 +177,11 @@ export class HealthMonitor {
     }
     if (timelocked > 0) {
       score += 25;
-      reasons.push(`${timelocked} reachout timelock (463) dalam 1 jam terakhir`);
+      reasons.push(`${timelocked} reachout timelock (463/475) dalam 1 jam terakhir`);
+    }
+    if (blocklistJumps > 0) {
+      score += 30;
+      reasons.push('Lonjakan jumlah kontak yang memblokir nomor ini dalam 24 jam terakhir');
     }
 
     // Koreksi #1: bobot warning vs critical dibedakan.
@@ -284,7 +302,7 @@ export class HealthMonitor {
 
   private cleanup(now: number): void {
     const retention = this.config.retentionMs ?? 21_600_000;
-    this.events = this.events.filter(e => now - e.timestamp < retention);
+    this.events = this.events.filter(e => now - e.timestamp < (e.type === 'blocklistJump' ? 86_400_000 : retention));
   }
 
   private checkAndNotify(): void {

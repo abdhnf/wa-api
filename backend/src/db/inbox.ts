@@ -214,3 +214,16 @@ export function getSessionOwnerId(sessionId: string, fallback = 'usr_c26f74d6'):
     return fallback;
   }
 }
+
+/**
+ * Nomor yang pernah mengirim pesan pribadi ke sesi ini.
+ *
+ * Dipakai anti-ban sebagai daftar "kontak dikenal": pesan ke mereka tidak
+ * memakai anggaran kontak baru, dan tetap boleh dikirim saat timelock 463.
+ */
+export function listNomorPernahMenghubungi(sessionId: string): string[] {
+  const rows = db
+    .prepare("SELECT DISTINCT from_phone AS nomor FROM inbound_messages WHERE session_id = ? AND chat_type = 'private' AND from_phone IS NOT NULL")
+    .all(sessionId) as { nomor: string }[];
+  return rows.map((r) => r.nomor);
+}

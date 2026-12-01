@@ -55,6 +55,9 @@ export const Playground: React.FC = () => {
 
  // Form states
  const [priority, setPriority] = useState<'normal' | 'high'>('normal');
+ // Daftar blast sudah memberi izin. Preset broadcast memakai anggaran kontak
+ // baru penuh hanya untuk batch opt-in.
+ const [bulkOptIn, setBulkOptIn] = useState(false);
  const [to, setTo] = useState('628');
  const [text, setText] = useState('Halo! Ini pesan uji coba dari *Baileys WhatsApp API*. 👋\n_Silakan reply pesan ini ya!_');
  const [showEmoji, setShowEmoji] = useState(false);
@@ -325,7 +328,7 @@ export const Playground: React.FC = () => {
  sessionId: selectedSession.id,
  recipients,
  text: bulkText,
- priority,
+ optIn: bulkOptIn,
  });
  }
 
@@ -919,11 +922,24 @@ export const Playground: React.FC = () => {
  placeholder="Ketik pesan broadcast..."
  className="w-full bg-surface-sunken border border-line rounded-md p-3 text-ink text-xs sm:text-sm focus:border-pine focus:outline-none font-sans leading-relaxed"
  />
+ <label className="mt-2 flex items-start gap-2 text-[11px] text-ink-soft cursor-pointer">
+ <input type="checkbox" checked={bulkOptIn} onChange={(e) => setBulkOptIn(e.target.checked)} className="mt-0.5 accent-pine" />
+ <span>
+ <strong>'''+OPTIN_LABEL+'''</strong> — mereka mendaftar atau meminta dihubungi nomor ini.
+ Tanpa centang, preset broadcast memakai batas kontak baru yang lebih kecil.
+ </span>
+ </label>
  </div>
  </div>
  )}
 
- {/* Prioritas Pengiriman (Queue Priority) */}
+ {/* Prioritas Pengiriman (Queue Priority). Blast selalu antrean normal:
+     jalur prioritas melewati guard anti-ban, jadi backend mengabaikannya untuk bulk. */}
+ {mode === 'bulk' ? (
+ <p className="pt-2 border-t border-line/80 text-[11px] text-ink-muted leading-relaxed">
+ Blast selalu masuk antrean normal dan melewati seluruh guard anti-ban (jeda aman, kuota, anggaran kontak baru, jam kirim).
+ </p>
+ ) : (
  <div className="pt-2 border-t border-line/80">
  <label className="block text-[11px] font-semibold text-ink-muted uppercase tracking-wider mb-2">
  Prioritas Pengiriman (Queue Priority)
@@ -966,6 +982,7 @@ export const Playground: React.FC = () => {
  </button>
  </div>
  </div>
+ )}
 
  {/* Submit Button */}
  <button
