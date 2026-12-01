@@ -245,9 +245,8 @@ Ketika backend dijalankan untuk pertama kali pada database yang baru/kosong, sis
 ### Siklus Hidup Sesi (Session Lifecycle)
 1. Buka dashboard panel di browser (`https://wa-api.domain.com` atau `http://SERVER_IP:5174`).
 2. Masuk ke tab **Sessions** ➔ Klik **Tambah Sesi**.
-3. Pilih metode pairing:
-   - **QR Code Pairing:** Scan via aplikasi WhatsApp di menu *Perangkat Tertaut (Linked Devices)*.
-   - **Pairing Code 8-Digit:** Masukkan nomor telepon aktif untuk menerima kode pairing teks 8 digit.
+3. Scan QR yang muncul lewat aplikasi WhatsApp di menu *Perangkat Tertaut (Linked Devices)*.
+   Pairing lewat kode 8 digit belum didukung.
 4. Setelah terhubung (`connected`), sesi otomatis tersimpan dan akan dipulihkan secara otomatis (*auto-restore*) jika server direstart.
 
 ### Quick Dispatch Test via cURL
@@ -309,7 +308,7 @@ wa-api/
 | `GET` | `/api/v1/auth/me` | Ambil profil akun & status kuota pesan aktif | Bearer JWT |
 | `POST` | `/api/v1/auth/rotate-key`| Rotasi mandiri API Key milik akun aktif | Bearer JWT |
 | `GET` | `/api/v1/sessions` | List status seluruh sesi WhatsApp yang terdaftar | API Key / JWT |
-| `POST` | `/api/v1/sessions` | Buat sesi baru (QR scan atau Pairing Code) | API Key / JWT |
+| `POST` | `/api/v1/sessions` | Buat sesi baru (pairing lewat QR) | API Key / JWT |
 | `POST` | `/api/v1/messages/send` | Kirim pesan teks (auto-route atau sesi spesifik) | API Key / JWT |
 | `POST` | `/api/v1/messages/send-media` | Kirim media file (gambar, video, audio, PDF) | API Key / JWT |
 | `GET` | `/api/v1/messages/status/:id` | Cek status receipt (sent, delivered, read) | API Key / JWT |

@@ -313,7 +313,7 @@ server {
  label: '03. Getting Started / Overview',
  category: 'system',
  icon: <Zap size={15} />,
- intro: 'Arsitektur komponen, siklus hidup sesi WhatsApp (QR vs Pairing Code), hierarki tingkatan akun (Role), dan panduan tes kirim pesan pertama.',
+ intro: 'Arsitektur komponen, siklus hidup sesi WhatsApp (pairing lewat QR), hierarki tingkatan akun (Role), dan panduan tes kirim pesan pertama.',
  guideBlocks: [
  {
  title: 'Kredensial Default Login Awal (Fresh Install)',
@@ -350,10 +350,10 @@ server {
  },
  {
  title: 'Siklus Hidup Sesi (Session Lifecycle)',
- desc: 'Dua cara mudah menghubungkan nomor WhatsApp ke gateway:',
+ desc: 'Cara menghubungkan nomor WhatsApp ke gateway:',
  items: [
- { label: 'Metode A: Scan QR Code', value: 'Buka menu Sessions ➔ Buat Sesi ➔ Buka WhatsApp di HP ➔ Perangkat Tertaut ➔ Scan QR yang muncul di layar.' },
- { label: 'Metode B: 8-Digit Pairing Code', value: 'Masukkan nomor HP berawalan 628xxx ➔ Masukkan kode 8 digit yang muncul di panel ke notifikasi WhatsApp HP Anda.' },
+ { label: 'Scan QR Code', value: 'Buka menu Sessions ➔ Buat Sesi ➔ Buka WhatsApp di HP ➔ Perangkat Tertaut ➔ Scan QR yang muncul di layar.' },
+ { label: 'Jika HP meminta passkey', value: 'Sebagian akun diminta "Continue on WhatsApp Web" (passkey) setelah scan. Langkah ini belum didukung engine Baileys, sehingga pairing akan berhenti karena timeout.' },
  { label: 'Auto-Restore Saat Restart', value: 'Sesi yang sudah terhubung akan otomatis direkoneksi kembali saat server reboot tanpa perlu scan ulang.' },
  ]
  },
