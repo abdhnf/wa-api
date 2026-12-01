@@ -78,6 +78,8 @@ export interface QueueSessionStatus {
   sessionId: string;
   isPaused: boolean;
   pauseReason?: string;
+  /** true = jeda ikut menahan antrean prioritas (lihat PersistedPauseEntry.semua). */
+  pauseAll?: boolean;
   pendingCount: number;
   priorityPendingCount: number;
   vipPendingCount?: number; // Deprecated alias untuk backward compatibility

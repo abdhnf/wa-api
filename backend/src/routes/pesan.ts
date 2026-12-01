@@ -13,6 +13,7 @@ import { generateApiKey } from '../security.js';
 import { getMessageById, db, checkAndIncrementWeeklyQuota, checkAndIncrementQuota, refundQuota } from '../db.js';
 import { sendTextSchema, sendMediaSchema, sendLocationSchema, sendBulkSchema, parseBody } from './schemas.js';
 import { manager } from './konteks.js';
+import { tolakSesi } from '../kepemilikan.js';
 import { tandaiTakeoverOperator } from '../chatbot.js';
 import { MEDIA_DIR, MEDIA_TTL_MS, MEDIA_ID_PATTERN, resolveMediaMime, resolveMediaExtension, mediaAbsoluteUrl } from './media.js';
 import type { FastifyInstance } from 'fastify';
@@ -207,14 +208,52 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     return { message: msg };
   });
 
+  // Aksi per pesan (retry / start / cancel) mengubah antrean sesi pemilik
+  // pesan, jadi diperiksa kepemilikan sesinya — sama seperti kontrol antrean
+  // per sesi. Sebelumnya retry tidak memeriksa ini sama sekali.
+  const tolakPesan = (req: any, id: string): { code: number; body: { error: string } } | null => {
+    const msg = getMessageById(id);
+    if (!msg) return { code: 404, body: { error: 'Pesan tidak ditemukan' } };
+    return tolakSesi(req.apiKeyUser, msg.sessionId);
+  };
+
   // Endpoint retry pengiriman pesan yang gagal
   app.post('/api/v1/messages/:id/retry', { preHandler: requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string };
+    const tolak = tolakPesan(req, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
     try {
       const retried = await manager.retryMessage(id);
       return { success: true, message: retried };
     } catch (err: any) {
       return reply.code(400).send({ error: err.message || 'Gagal retry pesan' });
+    }
+  });
+
+  // Start satuan: kirim satu pesan yang masih antre sekarang, walau antreannya dijeda.
+  app.post('/api/v1/messages/:id/start', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakPesan(req, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    try {
+      const res = manager.startMessage(id);
+      return { success: true, ...res };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err.message || 'Gagal memulai pesan' });
+    }
+  });
+
+  // Stop satuan: batalkan satu pesan yang belum terkirim.
+  app.post('/api/v1/messages/:id/cancel', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakPesan(req, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    const body = (req.body || {}) as { reason?: string };
+    try {
+      const msg = manager.cancelMessage(id, body.reason || 'Dibatalkan oleh pengguna');
+      return { success: true, message: msg };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err.message || 'Gagal membatalkan pesan' });
     }
   });
 
