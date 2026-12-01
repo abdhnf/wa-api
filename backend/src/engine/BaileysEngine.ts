@@ -1,8 +1,7 @@
-import { mkdirSync, existsSync, readdirSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
   useMultiFileAuthState,
   jidNormalizedUser,
   type WASocket,
@@ -12,6 +11,7 @@ import QRCode from 'qrcode';
 import pino from 'pino';
 import type { SessionInfo, OutboundMessage } from '../types.js';
 import { upsertSession, listSessions, updateMessageStatus, updateMessageWaId, getMessageByWaId, getMessageById } from '../db.js';
+import { resolveWaVersion } from './wa-version.js';
 
 /**
  * BaileysEngine — integrasi WhatsApp asli via @whiskeysockets/baileys.
@@ -102,15 +102,71 @@ interface ActiveSession {
    * ditolak WhatsApp berulang kali tidak memicu pembuatan socket tanpa henti.
    */
   pairingAttempts?: number;
+  /** Alasan socket pairing ditutup sebelum QR terbit, untuk pesan error ke panel. */
+  pairingGagal?: string;
 }
 
 /** Batas pembuatan ulang socket saat pairing sebelum menyerah dan melapor. */
 const MAX_PAIRING_ATTEMPTS = 3;
 
+/**
+ * Backoff reconnect: 3s, 6s, 12s, ... maksimal 5 menit, ditambah jitter.
+ *
+ * Dulu jeda hanya dinaikkan kalau connectSession() melempar. Padahal saat
+ * WhatsApp menolak koneksi (405/408/428), socket tetap berhasil DIBUAT lalu
+ * ditutup oleh server — sehingga setiap penutupan menjadwalkan retry baru 3
+ * detik kemudian, tanpa henti. Siklus konek-putus serapat itu justru pola yang
+ * diduga memicu pembatasan dari WhatsApp (Baileys #2691).
+ */
+const RECONNECT_BASE_MS = 3_000;
+const RECONNECT_MAX_MS = 5 * 60_000;
+
+/**
+ * 405 = WhatsApp menolak versi klien. Versi sudah diambil ulang setiap kali
+ * terjadi; kalau tetap ditolak sebanyak ini berturut-turut, berhenti dan
+ * serahkan ke operator (tombol Reconnect) daripada memukul server terus.
+ */
+const MAX_405_BERUNTUN = 5;
+
+/** Sudah tertaut = creds berisi identitas akun (`me`). QR yang tak dipindai tidak punya. */
+function sudahTertaut(creds: { me?: { id?: string } } | undefined): boolean {
+  return Boolean(creds?.me?.id);
+}
+
 export class BaileysEngine {
   private active = new Map<string, ActiveSession>();
+  /** Jumlah penutupan berturut-turut tanpa pernah 'open'. Direset saat 'open'. */
+  private gagalBeruntun = new Map<string, { total: number; kode405: number }>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Diset setelah 405: socket berikutnya wajib mengambil versi segar, bukan cache. */
+  private versiDitolak = false;
+  private versiTerakhir = '';
 
   constructor(private initialSessions: SessionInfo[]) {}
+
+  private batalkanReconnect(sessionId: string): void {
+    const t = this.reconnectTimers.get(sessionId);
+    if (t) clearTimeout(t);
+    this.reconnectTimers.delete(sessionId);
+  }
+
+  private jadwalkanReconnect(sessionId: string): void {
+    this.batalkanReconnect(sessionId);
+    const n = this.gagalBeruntun.get(sessionId)?.total ?? 1;
+    const dasar = Math.min(RECONNECT_BASE_MS * 2 ** Math.max(0, n - 1), RECONNECT_MAX_MS);
+    const jeda = Math.round(dasar * (1 + Math.random() * 0.2));
+    console.log(`[BaileysEngine] ${sessionId}: reconnect dalam ${Math.round(jeda / 1000)}s (gagal beruntun ${n}).`);
+    this.reconnectTimers.set(sessionId, setTimeout(() => {
+      this.reconnectTimers.delete(sessionId);
+      this.connectSession(sessionId).catch((err) => {
+        console.error(`[BaileysEngine] ${sessionId}: reconnect gagal dibuat:`, err?.message || err);
+        const g = this.gagalBeruntun.get(sessionId) ?? { total: 0, kode405: 0 };
+        g.total += 1;
+        this.gagalBeruntun.set(sessionId, g);
+        this.jadwalkanReconnect(sessionId);
+      });
+    }, jeda));
+  }
 
   /**
    * Restore semua session yang tersimpan di DB saat backend boot.
@@ -119,26 +175,32 @@ export class BaileysEngine {
   async restoreSavedSessions(): Promise<void> {
     const saved = listSessions();
     for (const s of saved) {
-      // Restore semua session yg punya kredensial di disk (status apapun
-      // kecuali yg memang belum pernah pairing). Jangan skip 'disconnected'
-      // karena itu status normal sesaat sebelum reconnect.
-      const authDir = join(SESSIONS_DIR, s.id);
-      let hasCreds = false;
+      // Restore HANYA sesi yang creds-nya sudah tertaut ke akun. Status DB
+      // tidak dipakai: sesi yang QR-nya tidak pernah dipindai juga berstatus
+      // 'connecting', dan dulu ikut dihidupkan sehingga setiap restart
+      // membuat QR baru tanpa ada yang memindai — terus berulang.
+      let tertaut = false;
       try {
-        hasCreds = existsSync(authDir) && readdirSync(authDir).length > 0;
-      } catch { hasCreds = false; }
-      if (s.status === 'connected' || s.status === 'connecting' || s.status === 'disconnected' || hasCreds) {
-        try {
-          await this.connectSession(s.id);
-          const act = this.active.get(s.id);
-          if (act) {
-            // Hanya isi nama/phone yg kosong; JANGAN timpa status live
-            if (!act.info.name || act.info.name === act.info.id) act.info.name = s.name;
-            if (!act.info.phone) act.info.phone = s.phone;
-          }
-        } catch (err) {
-          console.error(`[BaileysEngine] Gagal restore session ${s.id}:`, err);
+        const credsPath = join(SESSIONS_DIR, s.id, 'creds.json');
+        tertaut = existsSync(credsPath) && sudahTertaut(JSON.parse(readFileSync(credsPath, 'utf8')));
+      } catch { tertaut = false; }
+      if (!tertaut) {
+        if (s.status !== 'disconnected') {
+          upsertSession({ ...s, status: 'disconnected' });
+          console.log(`[BaileysEngine] ${s.id}: belum tertaut ke WhatsApp — tidak di-restore, status jadi disconnected.`);
         }
+        continue;
+      }
+      try {
+        await this.connectSession(s.id);
+        const act = this.active.get(s.id);
+        if (act) {
+          // Hanya isi nama/phone yg kosong; JANGAN timpa status live
+          if (!act.info.name || act.info.name === act.info.id) act.info.name = s.name;
+          if (!act.info.phone) act.info.phone = s.phone;
+        }
+      } catch (err) {
+        console.error(`[BaileysEngine] Gagal restore session ${s.id}:`, err);
       }
     }
   }
@@ -147,7 +209,14 @@ export class BaileysEngine {
   private async createSocket(sessionId: string): Promise<WASocket> {
     const authDir = join(SESSIONS_DIR, sessionId);
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const paksaSegar = this.versiDitolak;
+    this.versiDitolak = false;
+    const { version, source } = await resolveWaVersion(paksaSegar);
+    const label = `${version.join('.')} (${source})`;
+    if (label !== this.versiTerakhir) {
+      this.versiTerakhir = label;
+      console.log(`[BaileysEngine] Versi WA Web yang dipakai: ${label}`);
+    }
 
     const socket = makeWASocket({
       version,
@@ -304,6 +373,8 @@ export class BaileysEngine {
           }
           return;
         }
+        this.gagalBeruntun.delete(sessionId);
+        this.batalkanReconnect(sessionId);
         s.info.status = 'connected';
         s.info.phone = this.normalizePhone(socket.user?.id || s.info.phone);
         s.info.metrics.disconnectCountToday = 0;
@@ -337,6 +408,9 @@ export class BaileysEngine {
       } else if (u.connection === 'close') {
         const code = (u.lastDisconnect?.error as any)?.output?.statusCode;
         const reason = code === DisconnectReason.loggedOut ? 'logged_out' : 'disconnected';
+        // 405 = versi klien ditolak. Socket berikutnya (termasuk percobaan
+        // pairing) wajib mengambil versi segar, bukan dari cache.
+        if (code === 405) this.versiDitolak = true;
 
         // Saat scan ulang, socket pairing sering ditutup WhatsApp SEBELUM sempat
         // memancarkan QR — biasanya 401 (loggedOut) karena creds lama sudah
@@ -385,7 +459,10 @@ export class BaileysEngine {
         // Pairing gagal karena sebab lain: hentikan menunggu dan laporkan,
         // jangan biarkan request menggantung sampai timeout.
         if (s.pairing) {
-          console.error(`[BaileysEngine] ${sessionId}: socket pairing tertutup (${reason}) sebelum QR terbit.`);
+          console.error(`[BaileysEngine] ${sessionId}: socket pairing tertutup (${reason}, kode ${code ?? '-'}) sebelum QR terbit.`);
+          s.pairingGagal = code === 405
+            ? 'WhatsApp menolak versi klien (405). Versi sudah diperbarui otomatis — coba lagi.'
+            : `Koneksi pairing ditutup WhatsApp (kode ${code ?? 'tidak diketahui'}) sebelum QR terbit — coba lagi.`;
           s.pairing = false;
           this.active.delete(sessionId);
           if (s.qrTimer) clearTimeout(s.qrTimer);
@@ -413,18 +490,37 @@ export class BaileysEngine {
           this.onDisconnectCallback?.(sessionId);
         }
         this.active.delete(sessionId);
-        // Reconnect persisten (backoff naik) kalau bukan logout sengaja.
-        // connectSession yg gagal tidak boleh memutus rantai retry.
-        if (reason !== 'logged_out') {
-          const attempt = (delayMs: number) => {
-            setTimeout(() => {
-              this.connectSession(sessionId).catch(() => {
-                attempt(Math.min(delayMs * 2, 60000));
-              });
-            }, delayMs);
-          };
-          attempt(3000);
+        if (reason === 'logged_out') {
+          this.gagalBeruntun.delete(sessionId);
+          return;
         }
+
+        // Socket yang belum pernah tertaut (QR tidak dipindai sampai habis,
+        // biasanya 408 "QR refs attempts ended") TIDAK di-reconnect: reconnect
+        // hanya membuat QR baru yang juga tidak dipindai, terus-menerus. Setelah
+        // pair-success, Baileys menutup dengan 515 dan creds sudah berisi `me`,
+        // jadi jalur pairing yang sukses tetap lanjut di bawah.
+        if (!sudahTertaut(socket.authState?.creds)) {
+          console.log(`[BaileysEngine] ${sessionId}: QR tidak dipindai (kode ${code ?? '-'}) — berhenti, tidak membuat QR baru.`);
+          this.gagalBeruntun.delete(sessionId);
+          s.info.status = 'disconnected';
+          upsertSession(s.info);
+          return;
+        }
+
+        const g = this.gagalBeruntun.get(sessionId) ?? { total: 0, kode405: 0 };
+        g.total += 1;
+        g.kode405 = code === 405 ? g.kode405 + 1 : 0;
+        this.gagalBeruntun.set(sessionId, g);
+
+        if (g.kode405 >= MAX_405_BERUNTUN) {
+          console.error(`[BaileysEngine] ${sessionId}: WhatsApp menolak versi klien (405) ${g.kode405}x berturut-turut walau versi sudah diambil ulang — reconnect otomatis dihentikan. Gunakan Reconnect manual setelah Baileys diperbarui.`);
+          s.info.status = 'disconnected';
+          upsertSession(s.info);
+          return;
+        }
+        console.warn(`[BaileysEngine] ${sessionId}: koneksi tertutup (kode ${code ?? '-'}).`);
+        this.jadwalkanReconnect(sessionId);
       }
     });
 
@@ -694,6 +790,8 @@ export class BaileysEngine {
     // WhatsApp untuk memutus perangkat, sehingga scan ulang yang cuma berniat
     // menyegarkan sesi justru membatalkan sesi lama di sisi WhatsApp. Cukup
     // end() socket lokalnya — creds tetap sah kalau user batal scan.
+    this.batalkanReconnect(sessionId);
+    this.gagalBeruntun.delete(sessionId);
     const existing = this.active.get(sessionId);
     if (existing) {
       try { existing.socket.end(undefined); } catch {}
@@ -740,7 +838,7 @@ export class BaileysEngine {
     const qr = await qrPromise;
     if (!qr) {
       if (this.isReady(activeSession)) return { qr: '' };
-      throw new Error('QR timeout — coba lagi');
+      throw new Error(activeSession.pairingGagal || 'QR timeout — coba lagi');
     }
     return { qr };
   }
@@ -752,6 +850,8 @@ export class BaileysEngine {
   }
 
   async logout(sessionId: string): Promise<void> {
+    this.batalkanReconnect(sessionId);
+    this.gagalBeruntun.delete(sessionId);
     const s = this.active.get(sessionId);
     if (s) {
       try {
@@ -765,6 +865,10 @@ export class BaileysEngine {
   }
 
   async reconnectSession(sessionId: string): Promise<SessionInfo> {
+    // Reconnect manual = operator mengambil alih: hentikan jadwal otomatis dan
+    // mulai hitungan gagal dari nol (termasuk setelah berhenti karena 405).
+    this.batalkanReconnect(sessionId);
+    this.gagalBeruntun.delete(sessionId);
     const existing = this.active.get(sessionId);
 
     // Jika socket masih hidup dan sudah terautentikasi (connected),
@@ -814,6 +918,8 @@ export class BaileysEngine {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.batalkanReconnect(sessionId);
+    this.gagalBeruntun.delete(sessionId);
     const s = this.active.get(sessionId);
     if (s) {
       try {
