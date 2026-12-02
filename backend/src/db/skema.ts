@@ -201,6 +201,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages (session_id, cr
 CREATE INDEX IF NOT EXISTS idx_messages_user_time ON messages (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_batch ON messages (batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_wa_id ON messages (wa_message_id) WHERE wa_message_id IS NOT NULL;
+-- Lookup riwayat kirim per penerima (guard kontak baru, kategori "riwayat").
+CREATE INDEX IF NOT EXISTS idx_messages_session_recipient ON messages (session_id, recipient);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_api_logs_user_time ON api_logs (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_api_logs_created_at ON api_logs (created_at);

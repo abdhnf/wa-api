@@ -306,6 +306,11 @@ interface FormCustom {
   maxIdenticalMessages: string;
   kontakBaruPerHari: string;
   kontakBaruPerJam: string;
+  /** Rasio balasan kontak baru yang rendah memotong kuota (false = hanya peringatan). */
+  rasioMenahan: boolean;
+  minRasioBalasanPercent: string;
+  /** Jeda distraksi 5-20 menit sesekali di tengah blast. */
+  distraction: boolean;
   jamAktif: boolean;
   jamMulai: string;
   jamSelesai: string;
@@ -314,7 +319,9 @@ interface FormCustom {
   minMessagesBeforeEnforce: string;
   cooldownHours: string;
 }
-type KolomAngkaCustom = Exclude<keyof FormCustom, 'jamAktif' | 'replyRatioEnabled'>;
+type KolomAngkaCustom = Exclude<keyof FormCustom, 'jamAktif' | 'replyRatioEnabled' | 'rasioMenahan' | 'distraction'>;
+type IdPresetDasar = 'strict' | 'balanced' | 'broadcast';
+const isPresetDasar = (v: unknown): v is IdPresetDasar => v === 'strict' || v === 'balanced' || v === 'broadcast';
 
 /** Isi form dari config yang berlaku (atau preset); nilai kosong memakai `cadangan`. */
 function formDariConfig(rl: any = {}, kb: any = {}, rr: any = {}, cadangan?: FormCustom): FormCustom {
@@ -330,6 +337,9 @@ function formDariConfig(rl: any = {}, kb: any = {}, rr: any = {}, cadangan?: For
     maxIdenticalMessages: t(rl.maxIdenticalMessages, c?.maxIdenticalMessages ?? '2'),
     kontakBaruPerHari: t(kb.maxPerHari, c?.kontakBaruPerHari ?? '80'),
     kontakBaruPerJam: t(kb.maxPerJam, c?.kontakBaruPerJam ?? '15'),
+    rasioMenahan: kb.rasioMenahan === undefined ? (c?.rasioMenahan ?? true) : kb.rasioMenahan !== false,
+    minRasioBalasanPercent: t(kb.minRasioBalasan != null ? Math.round(kb.minRasioBalasan * 100) : undefined, c?.minRasioBalasanPercent ?? '10'),
+    distraction: rl.distraction === undefined ? (c?.distraction ?? true) : rl.distraction !== false,
     jamAktif: jam === undefined ? (c?.jamAktif ?? true) : Boolean(jam),
     jamMulai: t(jam?.mulai, c?.jamMulai ?? '7'),
     jamSelesai: t(jam?.selesai, c?.jamSelesai ?? '21'),
@@ -362,6 +372,7 @@ function validasiFormCustom(f: FormCustom): Partial<Record<KolomAngkaCustom, str
   cek('kontakBaruPerHari', 0, 1000);
   cek('kontakBaruPerJam', 0, 200);
   if (!e.kontakBaruPerHari && !e.kontakBaruPerJam && n('kontakBaruPerJam') > n('kontakBaruPerHari')) e.kontakBaruPerJam = 'Tidak boleh lebih besar dari batas per 24 jam';
+  if (f.rasioMenahan) cek('minRasioBalasanPercent', 0, 100);
   if (f.jamAktif) {
     cek('jamMulai', 0, 23);
     cek('jamSelesai', 1, 24);
@@ -497,8 +508,8 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   /** true setelah tombol Simpan ditekan sekali: kesalahan baru ditampilkan sejak itu atau saat kolom disentuh. */
   const [customDicoba, setCustomDicoba] = useState(false);
   const [customDisentuh, setCustomDisentuh] = useState<Set<string>>(new Set());
-  /** Preset yang terakhir dipakai lewat tombol "Mulai dari preset". */
-  const [customDari, setCustomDari] = useState<'strict' | 'balanced' | 'broadcast' | null>(null);
+  /** Preset dasar Custom: setelan yang tidak ada di form mengikuti preset ini. */
+  const [customBase, setCustomBase] = useState<IdPresetDasar>('balanced');
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [savingAntiBan, setSavingAntiBan] = useState(false);
   const [resettingCooldown, setResettingCooldown] = useState(false);
@@ -680,7 +691,13 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
     setCustomForm(formDariConfig(cfg.rateLimiter || {}, antiBanData?.kontakBaru?.config || {}, cfg.replyRatio || {}));
     setCustomDicoba(false);
     setCustomDisentuh(new Set());
-    setCustomDari(null);
+    // Dasar: basePreset Custom yang tersimpan, atau preset yang sedang aktif.
+    const presetSekarang = antiBanData?.preset;
+    setCustomBase(
+      presetSekarang === 'custom'
+        ? (isPresetDasar(antiBanData?.basePreset) ? antiBanData.basePreset : 'balanced')
+        : isPresetDasar(presetSekarang) ? presetSekarang : 'balanced',
+    );
     setShowConfigModal(true);
   };
 
@@ -715,10 +732,14 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
     const num = (v: string) => Number(v.replace(',', '.'));
     setSavingAntiBan(true);
     try {
+      // Config selalu dikirim LENGKAP untuk semua kolom di form, plus preset
+      // dasarnya. Dulu hanya sebagian, sehingga sisanya diam-diam ikut Balanced.
       const payload = {
         preset: 'custom',
         config: {
+          basePreset: customBase,
           rateLimiter: {
+            distraction: customForm.distraction,
             minDelayMs: Math.round(num(customForm.minDelaySec) * 1000),
             maxDelayMs: Math.round(num(customForm.maxDelaySec) * 1000),
             maxPerMinute: num(customForm.maxPerMinute),
@@ -731,6 +752,8 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
           kontakBaru: {
             maxPerHari: num(customForm.kontakBaruPerHari),
             maxPerJam: num(customForm.kontakBaruPerJam),
+            rasioMenahan: customForm.rasioMenahan,
+            minRasioBalasan: num(customForm.minRasioBalasanPercent) / 100,
           },
           replyRatio: {
             enabled: Boolean(customForm.replyRatioEnabled),
@@ -1072,7 +1095,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               ? { label: 'Habis', nada: 'wait' }
               : { label: 'Tersedia', nada: 'ok' },
       nilai: kb ? `${kb.terpakaiHari}/${kb.anggaranHari} hari · ${kb.terpakaiJam}/${kb.anggaranJam} jam` : '-',
-      ringkas: `Batch bertanda: ${(kb?.modeDitandai ?? 'longgar') === 'batasUmum' ? 'ikut batas umum' : `dilonggarkan ${kb?.kaliDitandai ?? 3}×`}. Dikenal: ${kb?.kontakDikenal ?? 0} pernah chat, ${kb?.kontakBerToken ?? '-'} ber-token.`,
+      ringkas: `Dikenal: ${kb?.kontakDikenal ?? 0} pernah chat, ${kb?.kontakBerToken ?? '-'} ber-token. Berriwayat kirim: ${kb?.kontakRiwayat ?? '-'} (×${kb?.kaliDitandai ?? 3}). Bertanda: ${(kb?.modeDitandai ?? 'longgar') === 'batasUmum' ? 'batas umum' : `×${kb?.kaliDitandai ?? 3}`}.`,
       bisaAtur: true,
     },
     {
@@ -1227,12 +1250,15 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               <BarisInfo label="Tingkat balasan (1-7 hari)" nilai={kb.faktor?.rasioBalasan == null ? '-' : `${Math.round(kb.faktor.rasioBalasan * 100)}% dari ${kb.faktor.sampel}`} />
               <BarisInfo label="Dikenal: pernah chat ke nomor ini" nilai={kb.kontakDikenal ?? 0} />
               <BarisInfo label="Dikenal: punya token WhatsApp" nilai={kb.kontakBerToken ?? '-'} />
+              <BarisInfo label={`Pernah terkirim ≤${kb.hariRiwayat ?? 90} hari (kuota ×${kb.kaliDitandai ?? 3})`} nilai={kb.kontakRiwayat ?? '-'} />
               <BarisInfo label="Pemblokir baru (24 jam)" nilai={`+${kb.kenaikanBlokir24Jam ?? 0}`} waspada={(kb.kenaikanBlokir24Jam ?? 0) > 0} />
               <BarisInfo label="Error 463 / 475 (7 hari)" nilai={`${kb.sanksi7Hari?.['463'] || 0} / ${kb.sanksi7Hari?.['475'] || 0}`} waspada={sanksi > 0} />
             </dl>
             <p className="text-[11px] text-ink-faint leading-relaxed">
               Kedua daftar &ldquo;dikenal&rdquo; bisa tumpang tindih: kebanyakan kontak yang pernah chat juga punya token. Kontak yang ada
-              di salah satunya tidak memakai kuota kontak baru.
+              di salah satunya tidak memakai kuota kontak baru. Penerima yang pernah kita kirimi (delivered/read) belum tentu mengenal kita,
+              jadi tetap memakai kuota, tetapi batasnya ×{kb.kaliDitandai ?? 3} dan tidak dihitung dalam rasio balasan. Kelonggaran ×{kb.kaliDitandai ?? 3}
+              dicabut 24 jam setelah error 463/475 atau selama rasio balasan rendah memotong kuota.
             </p>
             {(kb.faktor?.peringatan || kb.blokirStopSampai) && (
               <div className="flex items-start gap-1.5 text-[12px] text-honey-deep leading-relaxed">
@@ -1413,12 +1439,41 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   };
   // Preset yang angkanya sama persis dengan isian sekarang (null = sudah diubah).
   const PRESET_ISI_CEPAT = ['strict', 'balanced', 'broadcast'] as const;
+  const presetLengkap = (id: IdPresetDasar) => ab?.presetsLengkap?.[id] ?? ab?.presets?.[id];
   const presetCocokCustom = PRESET_ISI_CEPAT.find((id) => {
-    const pr = ab?.presets?.[id];
+    const pr = presetLengkap(id);
     if (!pr) return false;
     const f = formDariConfig(pr.rateLimiter || {}, pr.kontakBaru || {}, pr.replyRatio || {}, customForm);
     return (Object.keys(f) as (keyof FormCustom)[]).every((k) => String(f[k]) === String(customForm[k]));
   }) ?? null;
+  /**
+   * Perkiraan kuota kontak baru efektif dengan angka di form: batas × umur ×
+   * reputasi × blokir (rumus sama dengan KontakBaruGuard.anggaran). Reputasi
+   * dihitung ulang dari rasio balasan saat ini dengan rasioMenahan/minRasio form.
+   */
+  const kuotaEfektifCustom = (() => {
+    const kbS = ab?.kontakBaru;
+    if (!kbS || errCustom.kontakBaruPerHari || errCustom.kontakBaruPerJam) return null;
+    const num = (v: string) => Number(v.replace(',', '.'));
+    const f = kbS.faktor || {};
+    const umur = Number(f.umur ?? 1);
+    const blokir = Number(f.blokir ?? 1);
+    const rasio: number | null = f.rasioBalasan ?? null;
+    const sampel = Number(f.sampel ?? 0);
+    const minSampel = Number(kbS.config?.minSampelRasio ?? 20);
+    const minR = errCustom.minRasioBalasanPercent ? 0.1 : num(customForm.minRasioBalasanPercent) / 100;
+    const rendah = rasio !== null && sampel >= minSampel && rasio < minR;
+    const reputasi = customForm.rasioMenahan && rendah ? (rasio! >= minR / 2 ? 0.5 : 0.25) : 1;
+    const kali = umur * reputasi * blokir;
+    const hari = Math.floor(num(customForm.kontakBaruPerHari) * kali);
+    const jam = hari > 0 ? Math.max(1, Math.floor(num(customForm.kontakBaruPerJam) * kali)) : 0;
+    const potongan: string[] = [];
+    if (umur < 1) potongan.push(`umur nomor ×${umur.toFixed(2)}`);
+    if (reputasi < 1) potongan.push(`reputasi ×${reputasi} (rasio balasan ${Math.round((rasio ?? 0) * 100)}% dari ${sampel} < ${Math.round(minR * 100)}%)`);
+    if (blokir < 1) potongan.push('dihentikan karena lonjakan blokir');
+    const hanyaPeringatan = !customForm.rasioMenahan && rendah;
+    return { hari, jam, potongan, hanyaPeringatan, rasio, minR };
+  })();
   const lajuCustom = (() => {
     const err = errCustom;
     if (err.minDelaySec || err.maxDelaySec || err.maxPerMinute || err.maxPerHour || err.maxPerDay) return null;
@@ -1614,8 +1669,14 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
                 <p className="text-[11px] text-ink-muted flex items-start gap-1.5 leading-relaxed">
                   <Info size={12} className="shrink-0 mt-0.5" />
                   <span>
-                    <strong className="text-ink-soft">Preset {activePreset.charAt(0).toUpperCase() + activePreset.slice(1)}:</strong>{' '}
+                    <strong className="text-ink-soft">
+                      Preset {activePreset.charAt(0).toUpperCase() + activePreset.slice(1)}
+                      {activePreset === 'custom' && ab?.basePreset && ` (dasar ${ab.basePreset.charAt(0).toUpperCase() + ab.basePreset.slice(1)}${ab.basePresetLama ? ', lama' : ''})`}:
+                    </strong>{' '}
                     {ringkasanPresetAktif}
+                    {activePreset === 'custom' && ab?.basePresetLama && (
+                      <span className="text-honey-deep"> · Custom lama mengikuti Balanced untuk setelan yang tidak diisi; buka Custom lalu Simpan untuk memilih dasar.</span>
+                    )}
                   </span>
                 </p>
               )}
@@ -2113,22 +2174,33 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
       >
         <form id="form-custom" onSubmit={handleSaveCustomConfig} noValidate className="space-y-4 text-xs">
           {/* Isi cepat dari preset bawaan, lalu sesuaikan. */}
+          {ab?.preset === 'custom' && ab?.basePresetLama && (
+            <div className="flex items-start gap-2 rounded-md border border-honey-line/70 bg-honey-wash/50 px-3 py-2.5 text-[11px] text-honey-deep leading-relaxed">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <span>
+                Custom ini dibuat sebelum ada <strong>preset dasar</strong>, jadi setelan yang tidak tampil di sini mengikuti
+                Balanced (mis. rasio balasan memotong kuota). Pilih preset dasar yang sesuai lalu Simpan.
+              </span>
+            </div>
+          )}
+
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Mulai dari preset">
-              <span className="text-[11px] text-ink-muted">Mulai dari preset:</span>
+            <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="Preset dasar">
+              <span className="text-[11px] text-ink-muted">Preset dasar:</span>
               {PRESET_ISI_CEPAT.map((id) => {
-                const pr = ab?.presets?.[id];
+                const pr = presetLengkap(id);
                 if (!pr) return null;
-                const terpilih = presetCocokCustom === id;
+                const terpilih = customBase === id;
                 return (
                   <button
                     key={id}
                     type="button"
-                    aria-pressed={terpilih}
+                    role="radio"
+                    aria-checked={terpilih}
                     onClick={() => {
                       setCustomForm((f) => formDariConfig(pr.rateLimiter || {}, pr.kontakBaru || {}, pr.replyRatio || {}, f));
                       setCustomDisentuh(new Set());
-                      setCustomDari(id);
+                      setCustomBase(id);
                     }}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition ${
                       terpilih
@@ -2142,12 +2214,13 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
                 );
               })}
             </div>
-            <p className="text-[10.5px] text-ink-faint">
-              {presetCocokCustom
-                ? `Angka sama dengan preset ${presetCocokCustom.charAt(0).toUpperCase() + presetCocokCustom.slice(1)}. Ubah kolom mana pun untuk menyesuaikan.`
-                : customDari
-                  ? `Diubah dari preset ${customDari.charAt(0).toUpperCase() + customDari.slice(1)}.`
-                  : 'Angka saat ini tidak sama dengan preset mana pun.'}
+            <p className="text-[10.5px] text-ink-faint leading-snug">
+              {(() => {
+                const nama = customBase.charAt(0).toUpperCase() + customBase.slice(1);
+                return presetCocokCustom === customBase
+                  ? `Angka sama dengan preset ${nama}. Klik preset untuk mengisi ulang semua kolom; setelan yang tidak tampil di sini mengikuti preset dasar.`
+                  : `Angka sudah disesuaikan dari preset dasar ${nama}. Setelan yang tidak tampil di sini (warm-up, jeda kontak baru, ambang blokir) tetap mengikuti ${nama}.`;
+              })()}
             </p>
           </div>
 
@@ -2162,6 +2235,12 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               <KolomAngka id="c-max-delay" label="Jeda maksimum" satuan="detik" desimal value={customForm.maxDelaySec}
                 onChange={(v) => ubahCustom('maxDelaySec', v)} error={errTampil('maxDelaySec')} hint="1–120" />
             </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-[11px] text-ink-muted leading-snug">
+                Jeda distraksi: sesekali berhenti 5–20 menit seperti orang yang teralihkan (memperlambat blast).
+              </span>
+              <Toggle label="Jeda distraksi" checked={customForm.distraction} onChange={(v) => setCustomForm((f) => ({ ...f, distraction: v }))} />
+            </label>
             {lajuCustom && (
               <p className="flex items-start gap-1.5 rounded-md bg-sea-wash/40 border border-sea-line/50 px-2.5 py-2 text-[11px] text-ink-soft leading-relaxed">
                 <Info size={13} className="mt-0.5 shrink-0 text-sea" />
@@ -2193,7 +2272,8 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
             <legend className="px-1 text-xs font-bold text-ink">Kontak baru</legend>
             <p className="text-[11px] text-ink-muted leading-relaxed -mt-1">
               Penerima yang belum pernah chat dan tidak punya token WhatsApp. Ini batas maksimum; sistem memperkecilnya untuk nomor
-              muda atau reputasi rendah. Batch bertanda mengikuti setelan &ldquo;batch bertanda&rdquo; sesi.
+              muda, reputasi rendah, atau lonjakan blokir. Penerima yang pernah kita kirimi (delivered/read ≤{ab?.kontakBaru?.hariRiwayat ?? 90} hari)
+              dan batch bertanda mendapat ×{ab?.kontakBaru?.kaliDitandai ?? 3}.
             </p>
             <div className="grid grid-cols-2 gap-3">
               <KolomAngka id="c-kb-hari" label="Per 24 jam" satuan="kontak" value={customForm.kontakBaruPerHari}
@@ -2201,6 +2281,32 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               <KolomAngka id="c-kb-jam" label="Per jam" satuan="kontak" value={customForm.kontakBaruPerJam}
                 onChange={(v) => ubahCustom('kontakBaruPerJam', v)} error={errTampil('kontakBaruPerJam')} />
             </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-[11px] text-ink-muted leading-snug">
+                Potong kuota bila rasio balasan kontak baru rendah. Matikan untuk pengumuman satu arah: rasio rendah hanya diperingatkan.
+              </span>
+              <Toggle label="Rasio balasan memotong kuota" checked={customForm.rasioMenahan} onChange={(v) => setCustomForm((f) => ({ ...f, rasioMenahan: v }))} />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <KolomAngka id="c-kb-rasio" label="Rasio balasan minimum" satuan="%" value={customForm.minRasioBalasanPercent}
+                disabled={!customForm.rasioMenahan} onChange={(v) => ubahCustom('minRasioBalasanPercent', v)}
+                error={errTampil('minRasioBalasanPercent')} hint="Dinilai dari kontak baru 1–7 hari lalu" />
+            </div>
+            {kuotaEfektifCustom && (
+              <div className={`rounded-md border px-2.5 py-2 text-[11px] leading-relaxed ${
+                kuotaEfektifCustom.potongan.length ? 'bg-honey-wash/40 border-honey-line/60 text-ink-soft' : 'bg-sea-wash/40 border-sea-line/50 text-ink-soft'
+              }`}>
+                <span className="flex items-start gap-1.5">
+                  <Info size={13} className={`mt-0.5 shrink-0 ${kuotaEfektifCustom.potongan.length ? 'text-honey-deep' : 'text-sea'}`} />
+                  <span>
+                    Perkiraan kuota efektif: <strong>{kuotaEfektifCustom.hari}/hari, {kuotaEfektifCustom.jam}/jam</strong>
+                    {kuotaEfektifCustom.potongan.length ? ` — dipotong ${kuotaEfektifCustom.potongan.join(', ')}.` : ' (tanpa potongan).'}
+                    {kuotaEfektifCustom.hanyaPeringatan && ` Rasio balasan ${Math.round((kuotaEfektifCustom.rasio ?? 0) * 100)}% di bawah ${Math.round(kuotaEfektifCustom.minR * 100)}%, tapi hanya diperingatkan.`}
+                    {' '}Penerima berriwayat kirim dan batch bertanda: ×{ab?.kontakBaru?.kaliDitandai ?? 3}.
+                  </span>
+                </span>
+              </div>
+            )}
           </fieldset>
 
           <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
