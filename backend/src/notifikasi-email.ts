@@ -32,8 +32,8 @@ export async function kirimEmailRegistrasi(params: {
   email: string;
   nama?: string;
   metode: 'manual' | 'google';
-  kuotaPerHari: number;
-  kuotaPerMinggu: number;
+  kuotaBatas: number;
+  kuotaPeriode: string;
   butuhNomorWa: boolean;
 }): Promise<HasilKirimNotifikasi> {
   const cfg = konfigurasiLengkap();
@@ -48,8 +48,8 @@ export async function kirimEmailRegistrasi(params: {
     namaPenerima: params.nama,
     email: params.email,
     metode: params.metode,
-    kuotaPerHari: params.kuotaPerHari,
-    kuotaPerMinggu: params.kuotaPerMinggu,
+    kuotaBatas: params.kuotaBatas,
+    kuotaPeriode: params.kuotaPeriode,
     tautanPanel,
     butuhNomorWa: params.butuhNomorWa,
   };

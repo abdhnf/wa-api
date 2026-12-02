@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { KeyRound, Copy, Check, Eye, EyeOff, RotateCcw, AlertTriangle, X, ExternalLink, ShieldCheck, Sparkles, Infinity as InfinityIcon } from 'lucide-react';
-import { apiRotateMyKey } from '../api';
+import { apiRotateMyKey, apiGetMyProfile } from '../api';
+import { salinTeks } from '../lib/salin';
 
 interface ApiKeyModalProps {
  isOpen: boolean;
@@ -22,16 +23,28 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
  const [rotating, setRotating] = useState(false);
  const [confirmRotate, setConfirmRotate] = useState(false);
  const [error, setError] = useState<string | null>(null);
+ // Profil segar dari server setiap modal dibuka: data di localStorage diambil
+ // saat login dan angka kuotanya bisa sudah basi.
+ const [profil, setProfil] = useState<any>(null);
+ useEffect(() => {
+   if (!isOpen) return;
+   let batal = false;
+   apiGetMyProfile()
+     .then((p) => { if (!batal && p && !p.error) setProfil(p); })
+     .catch(() => {});
+   return () => { batal = true; };
+ }, [isOpen]);
 
  if (!isOpen) return null;
+ const akun = profil ? { ...user, ...profil } : user;
 
- const rawKey = user?.apiKey || localStorage.getItem('wa_api_key') || 'wa_live_not_generated';
+ const rawKey = akun?.apiKey || localStorage.getItem('wa_api_key') || 'wa_live_not_generated';
  const maskedKey = rawKey.length > 16 
  ? `${rawKey.slice(0, 10)}${'•'.repeat(18)}${rawKey.slice(-4)}`
  : '••••••••••••••••••••••••';
 
- const handleCopy = () => {
- navigator.clipboard.writeText(rawKey);
+ const handleCopy = async () => {
+ if (!(await salinTeks(rawKey))) return;
  setCopied(true);
  setTimeout(() => setCopied(false), 2000);
  };
@@ -63,15 +76,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
  const isAdmin = role === 'admin';
  const isSubscription = role === 'subscription';
 
- const usedToday = user?.usedToday || 0;
- const quotaPerDay = user?.quotaPerDay || (isAdmin ? 100000 : isSubscription ? 1000 : 100);
- const todayPct = isAdmin ? 100 : Math.min(100, Math.round((usedToday / quotaPerDay) * 100));
-
- // Kuota mingguan disinkronkan (default: 7x harian bila tidak ada)
- const usedWeek = user?.usedThisWeek || 0;
- const rawQuotaWeek = user?.quotaPerWeek || user?.quotaLimit;
- const quotaWeek = (rawQuotaWeek && rawQuotaWeek >= quotaPerDay) ? rawQuotaWeek : (quotaPerDay * 7);
- const weekPct = isAdmin ? 100 : Math.min(100, Math.round((usedWeek / quotaWeek) * 100));
+ // Kuota yang benar-benar ditegakkan backend: `quotaLimit` per `quotaPeriod`
+ // (lihat checkAndIncrementQuota). Angka "hari ini" lama (usedToday/quotaPerDay)
+ // tidak pernah di-reset dan tidak dipakai penegakan, jadi tidak ditampilkan.
+ const kuotaLimit: number = akun?.quotaLimit ?? akun?.quotaPerWeek ?? 100;
+ const kuotaPakai: number = akun?.usedInPeriod ?? akun?.usedThisWeek ?? 0;
+ const periode: string = akun?.quotaPeriod || 'weekly';
+ const labelPeriode = periode === 'daily' ? 'Hari ini' : periode === 'monthly' ? 'Periode bulan ini' : 'Minggu ini';
+ const satuanPeriode = periode === 'daily' ? 'hari' : periode === 'monthly' ? 'bulan' : 'minggu';
+ const resetAt = akun?.quotaResetAt ? new Date(akun.quotaResetAt) : null;
+ const infoReset = resetAt && !Number.isNaN(resetAt.getTime())
+   ? `Reset ${resetAt.toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`
+   : 'Periode baru mulai saat pesan berikutnya';
+ const kuotaPct = kuotaLimit > 0 ? Math.min(100, Math.round((kuotaPakai / kuotaLimit) * 100)) : 100;
 
  return (
  <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
@@ -213,7 +230,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
  <div className="bg-surface-sunken/60 border border-line/80 rounded-md p-4 space-y-3.5">
  <div className="flex items-center justify-between text-xs font-bold text-ink-soft">
  <span>Status Kuota Pengiriman</span>
- <span className="text-[11px] font-normal text-ink-muted font-mono">Reset jam 00:00 WIB</span>
+ {!isAdmin && <span className="text-[11px] font-normal text-ink-muted">{infoReset}</span>}
  </div>
 
  {isAdmin ? (
@@ -224,52 +241,35 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
  <InfinityIcon className="w-4 h-4 text-sea" />
  <span>Bebas Kuota (Unlimited Pesan)</span>
  </div>
- <span className="text-[11px] text-ink-muted font-mono">
- {usedToday} pesan terkirim hari ini
- </span>
  </div>
  <div className="w-full bg-surface-alt rounded-sm h-2 overflow-hidden">
  <div className="h-full rounded-sm bg-pine w-full" />
  </div>
  <p className="text-[11px] text-ink-muted">
- Sebagai Administrator, sistem tidak membatasi kuota kirim harian maupun mingguan.
+ Sebagai Administrator, sistem tidak membatasi kuota kirim Anda.
  </p>
  </div>
  ) : (
  /* Tampilan User Subscription & Free */
  <div className="space-y-3">
- {/* Hari ini */}
  <div className="space-y-1.5">
  <div className="flex justify-between text-xs">
- <span className="text-ink-muted">Hari Ini:</span>
+ <span className="text-ink-muted">{labelPeriode}:</span>
  <span className="font-semibold text-ink font-mono">
- {usedToday} <span className="text-ink-faint">/</span> {quotaPerDay.toLocaleString('id-ID')} <span className="text-ink-muted text-[11px]">pesan</span>
+ {kuotaPakai.toLocaleString('id-ID')} <span className="text-ink-faint">/</span> {kuotaLimit.toLocaleString('id-ID')} <span className="text-ink-muted text-[11px]">pesan/{satuanPeriode}</span>
  </span>
  </div>
  <div className="w-full bg-surface-alt rounded-sm h-2 overflow-hidden">
  <div
  className={`h-full rounded-sm transition-all duration-500 ${
- todayPct > 90 ? 'bg-clay' : todayPct > 70 ? 'bg-honey' : isSubscription ? 'bg-honey' : 'bg-pine-soft'
+ kuotaPct > 90 ? 'bg-clay' : kuotaPct > 70 ? 'bg-honey' : 'bg-pine-soft'
  }`}
- style={{ width: `${todayPct}%` }}
+ style={{ width: `${kuotaPct}%` }}
  />
  </div>
- </div>
-
- {/* Minggu ini */}
- <div className="space-y-1.5">
- <div className="flex justify-between text-xs">
- <span className="text-ink-muted">Minggu Ini:</span>
- <span className="font-semibold text-ink font-mono">
- {usedWeek} <span className="text-ink-faint">/</span> {quotaWeek.toLocaleString('id-ID')} <span className="text-ink-muted text-[11px]">pesan</span>
- </span>
- </div>
- <div className="w-full bg-surface-alt rounded-sm h-2 overflow-hidden">
- <div
- className="h-full rounded-sm bg-sea-soft transition-all duration-500"
- style={{ width: `${weekPct}%` }}
- />
- </div>
+ <p className="text-[11px] text-ink-muted">
+ Sisa {Math.max(0, kuotaLimit - kuotaPakai).toLocaleString('id-ID')} pesan. Pesan yang ditolak tidak mengurangi kuota.
+ </p>
  </div>
 
  {isSubscription && (

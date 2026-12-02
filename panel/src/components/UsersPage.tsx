@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react';
 import {
  Users,
  Sparkles,
- Shield,
  ShieldCheck,
  Key,
  RefreshCw,
@@ -18,18 +17,16 @@ import {
  Search,
  AlertCircle,
  AlertTriangle,
- Calendar,
  Globe,
  Eye,
  Lock,
  KeyRound,
+ RectangleEllipsis,
  Link2,
  Copy,
  Check,
  ExternalLink,
  X,
- ChevronRight,
- Send,
  Sliders,
  Phone
  } from 'lucide-react';
@@ -46,6 +43,7 @@ import {
  getStoredUser
 } from '../api';
 import { susunBarisWaktu, JamStatus } from '../lib/messageStatus';
+import { salinTeks } from '../lib/salin';
 
 interface UserItem {
  id: string;
@@ -328,9 +326,9 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  }
  };
 
- const handleCopyBlastLink = () => {
+ const handleCopyBlastLink = async () => {
  if (!blastLink.url) return;
- navigator.clipboard.writeText(blastLink.url);
+ if (!(await salinTeks(blastLink.url))) return;
  setBlastLinkCopied(true);
  setTimeout(() => setBlastLinkCopied(false), 2000);
  };
@@ -675,7 +673,8 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  setShowEditModal(true);
  }}
  title="Edit User"
- className="p-1.5 text-xs text-ink-soft hover:text-surface hover:bg-surface-alt rounded-md transition-colors"
+ aria-label={`Edit ${u.name}`}
+ className="p-1.5 text-xs text-ink-soft hover:text-ink hover:bg-surface-alt rounded-md transition-colors"
  >
  <Edit3 size={13} />
  </button>
@@ -683,6 +682,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  <button
  onClick={() => handleRotateKey(u)}
  title="Rotasi API Key"
+ aria-label={`Rotasi API key ${u.name}`}
  className="p-1.5 text-xs text-honey hover:text-honey-deep hover:bg-honey/10 rounded-md transition-colors"
  >
  <Key size={13} />
@@ -696,6 +696,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  setShowResetModal(true);
  }}
  title="Reset Password"
+ aria-label={`Reset password ${u.name}`}
  className="p-1.5 text-xs text-sea hover:text-sea-deep hover:bg-sea-soft/10 rounded-md transition-colors"
  >
  <Lock size={13} />
@@ -710,19 +711,21 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  setShowResetPinModal(true);
  }}
  title={u.hasBlastPin ? 'Reset PIN Blast Dashboard' : 'Pasang PIN Blast Dashboard'}
+ aria-label={`${u.hasBlastPin ? 'Reset' : 'Pasang'} PIN Blast ${u.name}`}
  className={`p-1.5 text-xs rounded-md transition-colors ${
  u.hasBlastPin
  ? 'text-honey hover:text-honey-deep hover:bg-honey/10'
  : 'text-ink-soft hover:text-ink hover:bg-surface-alt'
  }`}
  >
- <KeyRound size={13} />
+ <RectangleEllipsis size={13} />
  </button>
  )}
 
  <button
  onClick={() => handleViewBlastLink(u)}
  title={u.hasBlastToken ? 'Lihat link akses Blast Dashboard' : 'Link Blast belum dibuat'}
+ aria-label={`Link Blast ${u.name}`}
  className={`p-1.5 text-xs rounded-md transition-colors ${
  u.hasBlastToken
  ? 'text-sea hover:text-sea-deep hover:bg-sea-soft/10'
@@ -736,6 +739,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  <button
  onClick={() => handleDeleteUser(u)}
  title="Hapus User"
+ aria-label={`Hapus ${u.name}`}
  className="p-1.5 text-xs text-clay hover:text-clay-deep hover:bg-clay/10 rounded-md transition-colors"
  >
  <Trash2 size={13} />

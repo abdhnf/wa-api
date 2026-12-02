@@ -136,8 +136,11 @@ export function upsertGoogleUser(data: { googleId: string; email: string; name: 
 
   const nextWeek = new Date(Date.now() + 7 * 86400000).toISOString();
   db.prepare(
-    `INSERT INTO users (id, name, email, password_hash, role, api_key, quota_per_day, quota_per_week, used_this_week, quota_reset_at, status, google_id, auth_provider, avatar_url)
-     VALUES (?, ?, ?, ?, 'user', ?, 100, 700, 0, ?, 'active', ?, 'google', ?)`
+    // quota_limit/quota_period WAJIB diisi: kuota yang ditegakkan membaca
+    // quota_limit, bukan quota_per_week. Dulu kolom ini dibiarkan default (100),
+    // sehingga akun Google baru tampil "700/minggu" tapi ditolak setelah 100 pesan.
+    `INSERT INTO users (id, name, email, password_hash, role, api_key, quota_per_day, quota_per_week, quota_limit, quota_period, used_this_week, used_in_period, quota_reset_at, status, google_id, auth_provider, avatar_url)
+     VALUES (?, ?, ?, ?, 'user', ?, 100, 700, 700, 'weekly', 0, 0, ?, 'active', ?, 'google', ?)`
   ).run(id, data.name, data.email, randomPass, apiKey, nextWeek, data.googleId, data.avatarUrl ?? null);
 
   return { user: getUserById(id)!, baru: true };

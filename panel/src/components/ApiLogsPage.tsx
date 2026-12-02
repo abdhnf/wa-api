@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
  Activity, RefreshCw, Trash2, CheckSquare, Square,
- Filter, AlertCircle, AlertTriangle, CheckCircle2, Clock, Globe, ShieldAlert,
- ChevronLeft, ChevronRight, Loader2, ArrowUpDown, Lock
+ Filter, AlertCircle, AlertTriangle, CheckCircle2, Clock, ShieldAlert,
+ ChevronLeft, ChevronRight, Loader2, Lock
  } from 'lucide-react';
 import { apiGetApiLogs, apiDeleteApiLogs, apiClearApiLogs } from '../api';
 import { ringkasPerubahan as ringkas, bisaDihapus as bolehHapus } from '../lib/perubahanAudit';
@@ -204,27 +204,27 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
  const getStatusBadge = (code: number) => {
  if (code >= 200 && code < 300) {
  return (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold rounded-md bg-pine-soft/10 text-pine border border-pine/20">
+ <span className="inline-flex items-center gap-1 whitespace-nowrap px-2 py-0.5 text-[11px] font-bold rounded-md bg-pine-soft/10 text-pine border border-pine/20">
  <CheckCircle2 className="w-3 h-3" /> {code} OK
  </span>
  );
  }
  if (code === 401 || code === 403) {
  return (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold rounded-md bg-honey/10 text-honey border border-honey-line/20">
+ <span className="inline-flex items-center gap-1 whitespace-nowrap px-2 py-0.5 text-[11px] font-bold rounded-md bg-honey/10 text-honey border border-honey-line/20">
  <ShieldAlert className="w-3 h-3" /> {code} Denied
  </span>
  );
  }
  if (code === 429) {
  return (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold rounded-md bg-sea/10 text-sea border border-sea-line/20">
+ <span className="inline-flex items-center gap-1 whitespace-nowrap px-2 py-0.5 text-[11px] font-bold rounded-md bg-sea/10 text-sea border border-sea-line/20">
  <Clock className="w-3 h-3" /> 429 Rate Limit
  </span>
  );
  }
  return (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold rounded-md bg-clay/10 text-clay border border-clay-line/20">
+ <span className="inline-flex items-center gap-1 whitespace-nowrap px-2 py-0.5 text-[11px] font-bold rounded-md bg-clay/10 text-clay border border-clay-line/20">
  <AlertCircle className="w-3 h-3" /> {code} Error
  </span>
  );
@@ -333,13 +333,14 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
  {/* Universal Responsive Table */}
  <div className="bg-surface border border-line rounded-md overflow-hidden">
  <div className="w-full overflow-x-auto">
- <table className="w-full text-left border-collapse min-w-[850px]">
+ <table className={`w-full text-left border-collapse whitespace-nowrap ${isAdmin ? 'min-w-[1180px]' : 'min-w-[1040px]'}`}>
  <thead>
  <tr className="border-b border-line bg-surface-sunken/70 text-[11px] font-semibold text-ink-muted uppercase tracking-wider">
- <th className="py-3 px-4 w-10 text-center">
+ <th className="py-2.5 px-3 w-10 text-center">
  <button
  onClick={handleSelectAll}
- className="text-ink-muted hover:text-surface cursor-pointer"
+ className="text-ink-muted hover:text-ink cursor-pointer"
+ aria-label={isAllSelected ? 'Batalkan pilihan semua log' : 'Pilih semua log di halaman ini'}
  title={isAllSelected ? 'Batalkan pilihan' : 'Pilih semua di halaman ini'}
  >
  {isAllSelected ? (
@@ -349,29 +350,29 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
  )}
  </button>
  </th>
- <th className="py-3 px-4 w-24">Method</th>
- <th className="py-3 px-4">Endpoint</th>
- <th className="py-3 px-4 w-28">Agen</th>
- <th className="py-3 px-4 w-56">Perubahan</th>
- <th className="py-3 px-4 w-32">Status</th>
- <th className="py-3 px-4 w-24">Latency</th>
- <th className="py-3 px-4 w-36">IP Asal</th>
- {isAdmin && <th className="py-3 px-4 w-40">User</th>}
- <th className="py-3 px-4 w-44">Waktu (WIB)</th>
- <th className="py-3 px-4 w-12 text-center">Aksi</th>
+ <th className="py-2.5 px-3 w-24">Method</th>
+ <th className="py-2.5 px-3">Endpoint</th>
+ <th className="py-2.5 px-3 w-28">Agen</th>
+ <th className="py-2.5 px-3 w-56">Perubahan</th>
+ <th className="py-2.5 px-3 w-32">Status</th>
+ <th className="py-2.5 px-3 w-24">Latency</th>
+ <th className="py-2.5 px-3 w-36">IP Asal</th>
+ {isAdmin && <th className="py-2.5 px-3 w-40">User</th>}
+ <th className="py-2.5 px-3 w-44">Waktu (WIB)</th>
+ <th className="py-2.5 px-3 w-12 text-center">Aksi</th>
  </tr>
  </thead>
  <tbody className="divide-y divide-line/60 text-xs">
  {loading && logs.length === 0 ? (
  <tr>
- <td colSpan={isAdmin ? 11 : 10} className="py-12 text-center text-ink-muted">
+ <td colSpan={isAdmin ? 11 : 10} className="py-12 text-center text-ink-muted whitespace-normal">
    <Loader2 className="w-6 h-6 animate-spin mx-auto text-sea mb-2" />
  <span>Memuat log aktivitas...</span>
  </td>
  </tr>
  ) : logs.length === 0 ? (
  <tr>
- <td colSpan={isAdmin ? 11 : 10} className="py-12 text-center text-ink-muted">
+ <td colSpan={isAdmin ? 11 : 10} className="py-12 text-center text-ink-muted whitespace-normal">
    <Activity className="w-8 h-8 mx-auto text-ink-faint mb-2" />
  <p className="font-semibold text-ink-soft">Belum ada riwayat log API</p>
  <p className="text-[11px] text-ink-faint mt-0.5">
@@ -390,11 +391,12 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
  isSelected ? 'bg-sea-wash/20' : ''
  }`}
  >
- <td className="py-3 px-4 text-center">
+ <td className="py-2.5 px-3 text-center">
    {bisaDihapus(log) ? (
      <button
        onClick={() => handleToggleRow(log.id)}
-       className="text-ink-muted hover:text-surface cursor-pointer"
+       className="text-ink-muted hover:text-ink cursor-pointer"
+       aria-label={isSelected ? 'Batalkan pilihan log' : 'Pilih log'}
      >
        {isSelected ? (
          <CheckSquare className="w-4 h-4 text-sea" />
@@ -406,13 +408,13 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
      <Lock className="w-3.5 h-3.5 text-ink-faint mx-auto" aria-label="Bukti audit, terkunci" />
    )}
  </td>
- <td className="py-3 px-4 font-mono">{getMethodBadge(log.method)}</td>
- <td className="py-3 px-4 font-mono text-[11px] text-ink">
- <div className="truncate max-w-[280px]" title={log.endpoint}>
+ <td className="py-2.5 px-3 font-mono">{getMethodBadge(log.method)}</td>
+ <td className="py-2.5 px-3 font-mono text-[11px] text-ink">
+ <div className="truncate max-w-[260px]" title={log.endpoint}>
  {log.endpoint}
  </div>
  </td>
- <td className="py-3 px-4">
+ <td className="py-2.5 px-3">
    {log.actor ? (
      <span
        className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-sea-wash/60 text-sea border border-sea-line/30"
@@ -424,7 +426,7 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
      <span className="text-[11px] text-ink-faint">—</span>
    )}
  </td>
- <td className="py-3 px-4">
+ <td className="py-2.5 px-3">
    {(() => {
      const p = ringkas(log.params, log.paramsBefore);
      return (
@@ -439,7 +441,7 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
            {p.teks}
          </div>
          {p.catatan && (
-           <div className="text-[9px] text-ink-faint leading-tight mt-0.5">{p.catatan}</div>
+           <div className="text-[9px] text-ink-faint leading-tight mt-0.5 truncate" title={p.catatan}>{p.catatan}</div>
          )}
          {log.params && (
            <div className="text-[9px] text-ink-faint leading-tight">nilai tersaring</div>
@@ -448,32 +450,33 @@ export const ApiLogsPage: React.FC<ApiLogsPageProps> = ({ isAdmin, showToast }) 
      );
    })()}
  </td>
- <td className="py-3 px-4">{getStatusBadge(log.statusCode)}</td>
- <td className="py-3 px-4 font-mono text-ink-muted">
+ <td className="py-2.5 px-3">{getStatusBadge(log.statusCode)}</td>
+ <td className="py-2.5 px-3 font-mono text-ink-muted">
  <span className={log.durationMs > 1000 ? 'text-honey' : 'text-ink-soft'}>
  {log.durationMs}ms
  </span>
  </td>
- <td className="py-3 px-4 font-mono text-ink-muted text-[11px]">
+ <td className="py-2.5 px-3 font-mono text-ink-muted text-[11px]">
  {log.ip}
  </td>
  {isAdmin && (
- <td className="py-3 px-4 text-ink-soft">
+ <td className="py-2.5 px-3 text-ink-soft">
  <div className="truncate max-w-[150px]" title={log.userEmail || log.userName}>
  <span className="font-medium text-ink">{log.userName}</span>
  </div>
  </td>
  )}
- <td className="py-3 px-4 text-ink-muted text-[11px] whitespace-nowrap">
+ <td className="py-2.5 px-3 text-ink-muted text-[11px] whitespace-nowrap">
  {formatWib(log.createdAt)}
  </td>
- <td className="py-3 px-4 text-center">
+ <td className="py-2.5 px-3 text-center">
    {bisaDihapus(log) ? (
      <button
        onClick={() => handleDeleteSingle(log.id)}
        disabled={deleting}
        className="p-1.5 text-ink-faint hover:text-clay hover:bg-clay/10 rounded-lg transition cursor-pointer"
        title="Hapus baris log ini"
+       aria-label="Hapus baris log ini"
      >
        <Trash2 className="w-3.5 h-3.5" />
      </button>

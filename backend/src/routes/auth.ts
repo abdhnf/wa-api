@@ -9,8 +9,9 @@
 import { BLAST_DASHBOARD_URL_BAWAAN } from '../panel-url.js';
 import { requireAuth } from '../auth.js';
 import { hashPassword, verifyPassword, generateApiKey, checkLoginBruteForce, recordLoginFailure, recordLoginSuccess, verifyTurnstileToken, getClientIp } from '../security.js';
-import { getUserByEmail, getUserByPhone, getUserById, createUser, updateUser, setUserApiKey, setUserBlastPin, verifyAndBurnBlastLaunchToken, getOrCreateUserBlastAccessToken, rotateUserBlastAccessToken, getUserByBlastAccessToken, getSetting, upsertGoogleUser } from '../db.js';
+import { getUserByEmail, getUserByPhone, getUserById, createUser, updateUser, setUserApiKey, setUserBlastPin, verifyAndBurnBlastLaunchToken, getOrCreateUserBlastAccessToken, rotateUserBlastAccessToken, getUserByBlastAccessToken, getSetting, upsertGoogleUser, kuotaEfektif, pesanHariIni } from '../db.js';
 import { normalisasiNomor } from '../phone.js';
+import { verifikasiIdTokenGoogle, verifikasiAccessTokenGoogle, GoogleAuthError, type IdentitasGoogle } from '../google-auth.js';
 import { ajukanResetPassword, verifikasiTokenReset, pakaiTokenReset } from '../password-reset.js';
 import { kirimEmailRegistrasi } from '../notifikasi-email.js';
 import { loginSchema, registerSchema, forgotPasswordSchema, resetPasswordSchema, parseBody } from './schemas.js';
@@ -83,9 +84,11 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
       role: user.role,
       apiKey: user.apiKey,
       quotaPerDay: user.quotaPerDay,
-      usedToday: user.usedToday,
+      usedToday: pesanHariIni(user.id),
       quotaPerWeek: user.quotaPerWeek,
       usedThisWeek: user.usedThisWeek,
+      // Kuota yang ditegakkan (per periode), dengan nilai efektif — lihat kuotaEfektif.
+      ...kuotaEfektif(user),
       status: user.status,
       hasBlastPin: !!user.blastPinHash,
       phone: user.phone || '',
@@ -246,8 +249,30 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
       return reply.code(400).send({ error: 'User ini belum memiliki PIN keamanan blast yang terdaftar.' });
     }
 
+    // PIN hanya 6 digit, jadi percobaan salah dibatasi per akun (bukan hanya
+    // per IP): 5 kali salah mengunci link ini 15 menit, dari IP mana pun.
+    const kunciPin = `blast-pin:${user.id}`;
+    const cekKunci = checkLoginBruteForce(kunciPin);
+    if (!cekKunci.allowed) {
+      return reply.code(429).send({
+        error: `Terlalu banyak PIN salah. Coba lagi dalam ${Math.ceil((cekKunci.waitSeconds ?? 60) / 60)} menit.`,
+      });
+    }
+
     if (!verifyPassword(pin, user.blastPinHash)) {
-      return reply.code(401).send({ error: 'PIN keamanan yang Anda masukkan salah.' });
+      const gagal = recordLoginFailure(kunciPin);
+      if (gagal.locked) {
+        return reply.code(429).send({ error: 'Terlalu banyak PIN salah. Link dikunci 15 menit demi keamanan.' });
+      }
+      return reply.code(401).send({
+        error: `PIN keamanan yang Anda masukkan salah. Sisa ${gagal.remainingAttempts} percobaan.`,
+        remainingAttempts: gagal.remainingAttempts,
+      });
+    }
+    recordLoginSuccess(kunciPin);
+
+    if (user.status !== 'active') {
+      return reply.code(403).send({ error: 'Akun Anda sedang di-suspend. Hubungi administrator gateway.' });
     }
 
     // 3. Return kredensial & profil lengkap untuk dikonsumsi Blast Dashboard
@@ -260,8 +285,7 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
         role: user.role,
         apiKey: user.apiKey,
         quotaPerWeek: user.quotaPerWeek,
-        quotaLimit: user.quotaLimit,
-        usedInPeriod: user.usedInPeriod,
+        ...kuotaEfektif(user),
       }
     };
   });
@@ -283,32 +307,32 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
       return reply.code(403).send({ error: 'Login Google saat ini dinonaktifkan oleh Administrator.' });
     }
 
-    const body = (req.body || {}) as { credential?: string; email?: string; name?: string; googleId?: string; avatarUrl?: string };
-    let googleEmail = body.email;
-    let googleName = body.name;
-    let googleId = body.googleId;
-    let googleAvatar = body.avatarUrl;
+    // Identitas HANYA diambil dari bukti yang diverifikasi ke Google. Field
+    // `email`/`googleId` mentah dari body sengaja diabaikan: dulu keduanya
+    // diterima apa adanya, sehingga siapa pun bisa masuk sebagai email apa pun
+    // (termasuk admin) — lihat google-auth.ts.
+    const body = (req.body || {}) as { credential?: unknown; accessToken?: unknown };
+    const clientId = (getSetting('google_client_id') || '').trim();
+    if (!clientId) {
+      return reply.code(503).send({ error: 'Login Google belum dikonfigurasi (Client ID kosong).' });
+    }
 
-    // Jika dikirim JWT Credential dari Google GSI (Google Identity Services)
-    if (body.credential) {
-      try {
-        // Decode JWT payload (base64)
-        const parts = body.credential.split('.');
-        if (parts.length >= 2) {
-          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-          googleEmail = payload.email;
-          googleName = payload.name || payload.given_name || 'Google User';
-          googleId = payload.sub;
-          googleAvatar = payload.picture;
-        }
-      } catch (err) {
-        return reply.code(400).send({ error: 'Token kredensial Google tidak valid' });
+    let identitas: IdentitasGoogle;
+    try {
+      if (typeof body.credential === 'string' && body.credential) {
+        identitas = await verifikasiIdTokenGoogle(body.credential, clientId);
+      } else if (typeof body.accessToken === 'string' && body.accessToken) {
+        identitas = await verifikasiAccessTokenGoogle(body.accessToken, clientId);
+      } else {
+        return reply.code(400).send({ error: 'Kredensial Google wajib disertakan (credential atau accessToken).' });
       }
+    } catch (err) {
+      if (err instanceof GoogleAuthError) return reply.code(401).send({ error: err.message });
+      req.log.warn({ err }, '[auth:google] verifikasi ke Google gagal');
+      return reply.code(502).send({ error: 'Tidak dapat menghubungi Google untuk verifikasi. Coba lagi sebentar.' });
     }
 
-    if (!googleEmail || !googleId) {
-      return reply.code(400).send({ error: 'Data profil Google tidak lengkap (butuh email dan googleId)' });
-    }
+    const { googleId, email: googleEmail, name: googleName, avatarUrl: googleAvatar } = identitas;
 
     // Validasi Email / Domain Whitelist Google Auth
     const allowedDomainsSetting = (getSetting('google_allowed_domains') || '').trim();
@@ -352,8 +376,8 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
         email: user.email,
         nama: user.name,
         metode: 'google',
-        kuotaPerHari: user.quotaPerDay ?? 100,
-        kuotaPerMinggu: user.quotaPerWeek ?? 700,
+        kuotaBatas: user.quotaLimit ?? user.quotaPerWeek ?? 700,
+        kuotaPeriode: user.quotaPeriod ?? 'weekly',
         butuhNomorWa: !user.phone,
       });
     }
@@ -377,6 +401,7 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
         usedToday: user.usedToday,
         quotaPerWeek: user.quotaPerWeek,
         usedThisWeek: user.usedThisWeek,
+        ...kuotaEfektif(user),
         status: user.status,
         hasBlastPin: !!user.blastPinHash,
         phone: user.phone || '',
@@ -432,8 +457,8 @@ export function daftarkanRuteAuth(app: FastifyInstance): void {
       email: user.email,
       nama: user.name,
       metode: 'manual',
-      kuotaPerHari: user.quotaPerDay ?? 100,
-      kuotaPerMinggu: user.quotaPerWeek ?? 700,
+      kuotaBatas: user.quotaLimit ?? user.quotaPerWeek ?? 700,
+      kuotaPeriode: user.quotaPeriod ?? 'weekly',
       butuhNomorWa: !user.phone,
     });
 

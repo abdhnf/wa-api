@@ -85,3 +85,59 @@ export function refundQuota(userId: string, count: number): void {
 export function incrementUsage(userId: string): void {
   db.prepare('UPDATE users SET used_today = used_today + 1 WHERE id = ?').run(userId);
 }
+
+/**
+ * Kuota yang benar-benar berlaku saat ini, untuk DITAMPILKAN.
+ *
+ * Reset periode bersifat malas: `checkAndIncrementQuota` baru menolkan
+ * pemakaian saat pesan berikutnya dikirim. Akibatnya, pengguna yang lama tidak
+ * mengirim terlihat masih memakai kuota lama dengan tanggal reset yang sudah
+ * lewat (mis. "2 / 7000 · reset 24 Sep" di bulan Desember). Fungsi ini memberi
+ * angka yang sama dengan yang akan dipakai penegakan kuota: bila periode sudah
+ * lewat, pemakaian dianggap 0 dan `resetAt` null — periode baru dimulai saat
+ * pesan berikutnya dikirim.
+ */
+export function kuotaEfektif(user: {
+  role?: string;
+  quotaLimit?: number;
+  quotaPerWeek?: number;
+  usedInPeriod?: number;
+  usedThisWeek?: number;
+  quotaPeriod?: string;
+  quotaResetAt?: string;
+}): { quotaLimit: number; usedInPeriod: number; quotaPeriod: string; quotaResetAt: string | null; remainingInPeriod: number | null } {
+  const quotaLimit = user.quotaLimit ?? user.quotaPerWeek ?? 100;
+  const quotaPeriod = user.quotaPeriod || 'weekly';
+  const resetAt = user.quotaResetAt ? new Date(user.quotaResetAt) : null;
+  const lewat = !resetAt || Number.isNaN(resetAt.getTime()) || resetAt.getTime() < Date.now();
+  const usedInPeriod = lewat ? 0 : (user.usedInPeriod ?? user.usedThisWeek ?? 0);
+  return {
+    quotaLimit,
+    usedInPeriod,
+    quotaPeriod,
+    quotaResetAt: lewat ? null : resetAt!.toISOString(),
+    remainingInPeriod: user.role === 'admin' ? null : Math.max(0, quotaLimit - usedInPeriod),
+  };
+}
+
+/**
+ * Jumlah pesan milik user yang masuk antrean sejak pukul 00:00 WIB hari ini.
+ *
+ * Menggantikan kolom `used_today` untuk tampilan: kolom itu hanya pernah
+ * ditambah dan tidak pernah dinolkan, jadi angkanya terus membesar. Dihitung
+ * dari tabel `messages` (indeks user_id, created_at) sehingga selalu benar.
+ * WIB tidak punya DST, jadi offset +7 jam tetap.
+ */
+export function pesanHariIni(userId: string): number {
+  const OFFSET_WIB_MS = 7 * 3600_000;
+  const sekarang = Date.now();
+  const awalHariWib = Math.floor((sekarang + OFFSET_WIB_MS) / 86_400_000) * 86_400_000 - OFFSET_WIB_MS;
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND created_at >= ?')
+      .get(userId, new Date(awalHariWib).toISOString()) as { n: number } | undefined;
+    return row?.n ?? 0;
+  } catch {
+    return 0;
+  }
+}

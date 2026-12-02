@@ -7,7 +7,7 @@
  */
 import { requireApiKey, requireAuth } from '../auth.js';
 import { BLAST_DASHBOARD_URL_BAWAAN } from '../panel-url.js';
-import { listMessagesPaged, pesanUntukDaftar, getAllSettings, setSettings, getAllUserSettings, setUserSettings } from '../db.js';
+import { listMessagesPaged, pesanUntukDaftar, getAllSettings, setSettings, getAllUserSettings, setUserSettings, kuotaEfektif, pesanHariIni } from '../db.js';
 import { simpanKonfigurasiMail, ujiKoneksiMail, kirimEmail, konfigurasiUntukKlien, PRESET_PROVIDER } from '../mailer.js';
 import { templateEmailUji, templateEmailUjiTeks, BRAND } from '../mail-templates.js';
 import { manager } from './konteks.js';
@@ -20,17 +20,16 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
   // dipakai konsumen seperti WhatsApp Blast Dashboard.
   app.get('/api/v1/usage', { preHandler: requireApiKey }, async (req) => {
     const u = req.apiKeyUser!;
-    const quotaLimit = u.quotaLimit ?? u.quotaPerWeek ?? 0;
-    const usedInPeriod = u.usedInPeriod ?? 0;
+    const k = kuotaEfektif(u);
     return {
+      // Field lama dipertahankan demi kompatibilitas, tapi nilainya kini jujur:
+      // usedToday dihitung dari tabel pesan (sejak 00:00 WIB), dan `remaining`
+      // sama dengan sisa kuota yang benar-benar ditegakkan. quotaPerDay hanya
+      // informasi — batas yang ditegakkan adalah quotaLimit per quotaPeriod.
       quotaPerDay: u.quotaPerDay,
-      usedToday: u.usedToday,
-      remaining: Math.max(0, u.quotaPerDay - u.usedToday),
-      quotaLimit,
-      usedInPeriod,
-      quotaPeriod: u.quotaPeriod ?? 'weekly',
-      quotaResetAt: u.quotaResetAt,
-      remainingInPeriod: u.role === 'admin' ? null : Math.max(0, quotaLimit - usedInPeriod),
+      usedToday: pesanHariIni(u.id),
+      remaining: k.remainingInPeriod,
+      ...k,
     };
   });
 

@@ -500,7 +500,8 @@ export async function apiGetAuthConfig() {
   return request('/auth/config');
 }
 
-export async function apiLoginGoogle(data: { credential?: string; email?: string; name?: string; googleId?: string; avatarUrl?: string }) {
+/** Login Google: kirim ID token One Tap (`credential`) atau token akses tombol login (`accessToken`). */
+export async function apiLoginGoogle(data: { credential?: string; accessToken?: string }) {
   const res = await request('/auth/google', {
     method: 'POST',
     body: JSON.stringify(data),

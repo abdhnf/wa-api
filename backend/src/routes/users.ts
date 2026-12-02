@@ -8,7 +8,7 @@
 import { requireAdmin } from '../auth.js';
 import { BLAST_DASHBOARD_URL_BAWAAN } from '../panel-url.js';
 import { hashPassword, generateApiKey } from '../security.js';
-import { getUserByEmail, getUserByPhone, getUserById, listUsers, createUser, updateUser, deleteUser, setUserPassword, setUserApiKey, setUserBlastPin, clearUserBlastPin, getUserBlastAccessToken, getSetting } from '../db.js';
+import { getUserByEmail, getUserByPhone, getUserById, listUsers, createUser, updateUser, deleteUser, setUserPassword, setUserApiKey, setUserBlastPin, clearUserBlastPin, getUserBlastAccessToken, getSetting, kuotaEfektif } from '../db.js';
 import { normalisasiNomor } from '../phone.js';
 import { createUserSchema, parseBody } from './schemas.js';
 import type { FastifyInstance } from 'fastify';
@@ -21,7 +21,17 @@ export function daftarkanRuteUsers(app: FastifyInstance): void {
     return {
       users: listUsers().map((u) => {
         const { passwordHash, blastPinHash, blastAccessToken, ...rest } = u as any;
-        return { ...rest, hasBlastPin: !!blastPinHash, hasBlastToken: !!blastAccessToken };
+        // Angka kuota memakai nilai efektif: periode yang sudah lewat tampil 0,
+        // bukan sisa pemakaian lama dengan tanggal reset yang sudah lewat.
+        const k = kuotaEfektif(u);
+        return {
+          ...rest,
+          usedInPeriod: k.usedInPeriod,
+          usedThisWeek: k.usedInPeriod,
+          quotaResetAt: k.quotaResetAt ?? undefined,
+          hasBlastPin: !!blastPinHash,
+          hasBlastToken: !!blastAccessToken,
+        };
       }),
     };
   });

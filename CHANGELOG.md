@@ -5,6 +5,67 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — audit ulang panel & alur masuk Blast Dashboard
+
+### Security
+
+- `POST /auth/google` kini memverifikasi identitas ke Google. Sebelumnya endpoint
+  menerima `email` + `googleId` mentah dari body (dan payload ID token tanpa cek
+  tanda tangan), sehingga siapa pun bisa mendapat JWT untuk email mana pun —
+  termasuk admin — selama login Google aktif. Sekarang hanya menerima
+  `credential` (ID token, diverifikasi RS256 dengan JWKS Google + `aud`/`iss`/`exp`)
+  atau `accessToken` (dicek ke tokeninfo: harus diterbitkan untuk Client ID ini).
+  Email wajib terverifikasi Google. Panel mengirim `accessToken`, bukan profil.
+- `POST /auth/verify-blast-launch`: 5 PIN salah mengunci akun 15 menit (per akun,
+  bukan per IP); akun suspended ditolak dengan 403.
+
+### Fixed
+
+- Kuota tampil basi: reset periode bersifat malas, jadi pengguna yang lama tidak
+  mengirim terlihat "2 / 7000 · reset 24 Sep" di bulan Desember. `/auth/me`,
+  `/usage`, `/users`, dan `verify-blast-launch` kini memakai `kuotaEfektif()`
+  (periode lewat = pemakaian 0, `quotaResetAt` null).
+- Modal API Key menampilkan kuota yang benar-benar ditegakkan (`quotaLimit` per
+  periode) dan memuat ulang profil saat dibuka; angka "hari ini" yang tidak pernah
+  di-reset dan label "Reset jam 00:00 WIB" yang keliru dihapus.
+- Sessions: detail "Kesehatan sesi" selalu "belum tersedia" karena membaca
+  `res.health`, padahal datanya di `res.antiBan.health`.
+- Tombol Salin (API key, link Blast, secret webhook, Docs, Settings) gagal diam-diam
+  bila panel dibuka lewat http://IP — `navigator.clipboard` hanya ada di konteks
+  aman. Kini memakai `salinTeks()` dengan fallback.
+- Modal Blast: tidak lagi memanggil `/settings` (403) untuk non-admin; "Ganti PIN"
+  punya judul dan tombol Batal sendiri; konfirmasi generate ulang memakai dialog
+  panel; Escape menutup modal; teks cara kerja menjelaskan bahwa browser yang sudah
+  masuk tetap masuk sampai API key dirotasi.
+- Users: ikon tombol Edit menghilang saat hover; ikon PIN Blast dibedakan dari
+  ikon API key; semua tombol ikon punya `aria-label`.
+- Settings: panduan Google tidak lagi meminta mendaftarkan redirect URI
+  `/api/v1/auth/google/callback` yang tidak pernah ada.
+- Navigasi: halaman terakhir diingat setelah refresh; tombol Menu di bar bawah
+  menandai Chatbot/Webhooks; polling daftar user tiap 10 detik yang hasilnya tidak
+  dipakai dihapus.
+- Playground: ajakan "tautkan di Sessions" saat akun belum punya nomor; waktu
+  riwayat memakai format Indonesia beserta tanggal.
+- Playground: riwayat pengiriman memakai `QueueTable` yang sama dengan Live
+  Monitor & Command Center (hitung mundur jeda, status satu baris). Polling kini
+  membaca halaman aktif lewat ref — dulu 3 detik setelah klik Next tabel melompat
+  kembali ke halaman 1 — dan dipercepat ke 1,5 dtk selama ada jeda berjalan.
+- Akun baru via Google kini dibuat dengan `quota_limit` 700/minggu. Dulu kolom itu
+  dibiarkan default 100, jadi akun tampil "700/minggu" tapi ditolak setelah 100 pesan.
+- `/usage`: `usedToday` dihitung dari tabel pesan sejak 00:00 WIB (kolom
+  `used_today` tidak pernah dinolkan) dan `remaining` = sisa kuota yang ditegakkan.
+  Docs: endpoint ini hanya menerima X-API-Key, bukan JWT.
+- Onboarding dan email selamat datang menampilkan kuota yang ditegakkan
+  (`quotaLimit` per periode), bukan "per hari" yang tidak pernah dibatasi.
+- API Logs: sel tabel satu baris (badge status tidak lagi pecah "200 / OK"), tabel
+  digeser ke samping dengan lebar minimum; ikon pilih baris tidak hilang saat hover.
+- Settings: penanda "Ada perubahan yang belum disimpan" yang menempel di bawah layar
+  dengan tombol Simpan/Batalkan; tombol simpan atas nonaktif bila tidak ada perubahan.
+  Kartu Email dipindah keluar form utama — dulu menekan Enter di kolom email justru
+  menyimpan pengaturan sistem.
+- Import yang tidak dipakai dibersihkan (peringatan lint 71 → 43).
+
+---
 ## [Unreleased] — tata ulang Live Monitor, jam kirim per sesi, setelan anti-ban untuk dashboard
 
 ### Added

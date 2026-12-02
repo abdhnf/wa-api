@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
-  Send, Smartphone, Zap, ShieldCheck, CheckCircle2, Clock, AlertTriangle,
+  Send, Smartphone, Zap, CheckCircle2, Clock, 
   FileText, Image as ImageIcon, MapPin, Users, Download, Upload,
-  Paperclip, RefreshCw, X, XCircle, Loader2, Bold, Italic, Strikethrough,
+  Paperclip, RefreshCw, X, Loader2, Bold, Italic, Strikethrough,
   Code, Smile, CheckCheck, ChevronLeft, ChevronRight
 } from 'lucide-react';
 import {
@@ -10,30 +10,17 @@ import {
   apiGetSessions, apiGetSessionMessages, apiGetAutoRotateStatus
 } from '../api';
 import { Toast } from './Toast';
-import { JamStatus } from '../lib/messageStatus';
+import { QueueTable } from './QueueTable';
+import { adaYangBerjalan, type BarisAntrean } from '../lib/antrean';
 import waChatDoodle from '../assets/wa-chat-doodle.png';
 
 type PlaygroundMode = 'text' | 'media' | 'location' | 'bulk';
 
-interface MessageLog {
-  id: string;
-  recipient: string;
-  mode: string;
-  status: 'pending' | 'pacing' | 'sending' | 'sent' | 'delivered' | 'read' | 'failed' | 'invalid_number' | 'not_registered' | 'cancelled';
-  errorDetail?: string;
-  delay: string;
-  timestamp: string;
-  detail?: string;
-  /**
-   * Waktu kejadian per status, epoch milidetik — dari `statusTimes` di payload
-   * pesan. Tanpa ini jam status terkini tidak bisa ditampilkan (pesan lama).
-   */
-  statusTimes?: Partial<Record<string, number>>;
-}
 
 const COMMON_EMOJIS = ['👍', '👋', '🔥', '✅', '⚠️', '🎉', '🚀', '💡', '🤖', '📱', '💬', '🕒', '❤️', '🙏', '💯', '✨'];
 
-export const Playground: React.FC = () => {
+/** `onBukaSesi`: pindah ke halaman Sessions, dipakai ajakan saat akun belum punya nomor. */
+export const Playground: React.FC<{ onBukaSesi?: () => void }> = ({ onBukaSesi }) => {
  const [sessions, setSessions] = useState<any[]>([]);
  const [autoRotateStatus, setAutoRotateStatus] = useState<any | null>(null);
  const [selectedSession, setSelectedSession] = useState<any | null>(null);
@@ -51,7 +38,15 @@ export const Playground: React.FC = () => {
  if (toastTimer.current) clearTimeout(toastTimer.current);
  toastTimer.current = setTimeout(() => setToast(null), 3500);
  }, []);
- const [logs, setLogs] = useState<MessageLog[]>([]);
+ // Baris riwayat memakai bentuk yang sama dengan tabel antrean Monitor &
+ // Command Center supaya ketiganya dirender oleh QueueTable yang sama.
+ const [logs, setLogs] = useState<BarisAntrean[]>([]);
+ const [serverOffsetMs, setServerOffsetMs] = useState(0);
+ // Halaman & status "ada yang berjalan" dibaca lewat ref oleh loop polling.
+ // Dulu polling memakai `historyPage` dari closure saat sesi dipilih, sehingga
+ // 3 detik setelah klik Next tabel melompat kembali ke halaman 1.
+ const historyPageRef = useRef(1);
+ const adaAktifRef = useRef(false);
 
  // Form states
  const [priority, setPriority] = useState<'normal' | 'high'>('normal');
@@ -159,7 +154,7 @@ export const Playground: React.FC = () => {
  };
 
  // Fetch message logs (realtime polling HANYA untuk riwayat pesan)
- const fetchLogs = async (silent = true, page: number = historyPage) => {
+ const fetchLogs = async (silent = true, page: number = historyPageRef.current) => {
    const targetId = selectedSessionIdRef.current || selectedSession?.id;
    if (!targetId) return;
    if (!silent) setRefreshingLogs(true);
@@ -171,19 +166,13 @@ export const Playground: React.FC = () => {
      const res = await apiGetSessionMessages(targetId, {
        limit: historyLimit,
        offset: (page - 1) * historyLimit,
+       fields: 'lite',
      });
      if (res && res.messages) {
-       const mapped: MessageLog[] = res.messages.map((m: any) => ({
-         id: m.id,
-         recipient: m.to,
-         mode: m.mode,
-         status: m.status,
-         delay: `${(m.jitterDelayMs / 1000).toFixed(1)}s`,
-         timestamp: new Date(m.timestamp || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-         detail: m.text || m.fileName || m.name || m.mode,
-         statusTimes: m.statusTimes,
-       }));
-       setLogs(mapped);
+       const rows = res.messages as BarisAntrean[];
+       setLogs(rows);
+       adaAktifRef.current = adaYangBerjalan(rows);
+       if (typeof res.serverNow === 'number') setServerOffsetMs(res.serverNow - Date.now());
        setHistoryTotal(Number(res.total) || 0);
      }
    } catch (e) {
@@ -199,14 +188,27 @@ export const Playground: React.FC = () => {
  }, []);
 
  // Polling riwayat logs tiap 3 detik (tanpa refresh session atau input form)
+ // Polling dipercepat (1,5 dtk) selama ada pesan yang jedanya berjalan, supaya
+ // status berganti tepat setelah hitung mundur habis; selebihnya 3 dtk.
  useEffect(() => {
  if (!selectedSession?.id) return;
  selectedSessionIdRef.current = selectedSession.id;
- fetchLogs(false); // Fetch awal saat ganti session
- const interval = setInterval(() => {
- fetchLogs(true); // Polling silent di background
- }, 3000);
- return () => clearInterval(interval);
+ historyPageRef.current = 1;
+ setHistoryPage(1);
+ let berhenti = false;
+ let timer: ReturnType<typeof setTimeout> | undefined;
+ const jadwalkan = () => {
+   if (!berhenti) timer = setTimeout(putar, adaAktifRef.current ? 1500 : 3000);
+ };
+ const putar = async () => {
+   await fetchLogs(true);
+   jadwalkan();
+ };
+ fetchLogs(false, 1).then(jadwalkan);
+ return () => {
+   berhenti = true;
+   if (timer) clearTimeout(timer);
+ };
  }, [selectedSession?.id]);
 
  // Handle file select for media
@@ -431,10 +433,21 @@ export const Playground: React.FC = () => {
  <span className="text-ink-muted text-[11px]">(Pool butuh ≥ 2 nomor)</span>
  </div>
  ) : sessions.length === 0 ? (
+ onBukaSesi ? (
+ <button
+ type="button"
+ onClick={onBukaSesi}
+ className="inline-flex items-center gap-2 px-3 py-2 rounded-md bg-honey/10 border border-honey-line/40 text-xs text-honey-deep font-semibold hover:bg-honey/20 transition cursor-pointer"
+ >
+ <span className="w-1.5 h-1.5 rounded-sm bg-honey shrink-0"></span>
+ Belum ada nomor — tautkan di Sessions →
+ </button>
+ ) : (
  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-md bg-honey/10 border border-honey-line/25 text-xs text-honey-deep">
  <span className="w-1.5 h-1.5 rounded-sm bg-honey shrink-0"></span>
  <span className="font-medium">Belum Ada Nomor</span>
  </div>
+ )
  ) : (
  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-md bg-surface-sunken border border-line text-xs text-ink-muted">
  <span className="w-1.5 h-1.5 rounded-sm bg-ink-faint shrink-0"></span>
@@ -1075,7 +1088,7 @@ export const Playground: React.FC = () => {
  <div className="p-4 sm:p-5 border-b border-line flex flex-col sm:flex-row sm:items-center justify-between gap-3">
  <div>
  <h3 className="text-sm font-bold text-ink">Riwayat Pengiriman & Delivery Status</h3>
- <p className="text-xs text-ink-muted">Status update otomatis (polling receipt WhatsApp tiap 3 detik)</p>
+ <p className="text-xs text-ink-muted">Status diperbarui otomatis; jeda anti-ban dihitung mundur per detik.</p>
  </div>
  <button
  onClick={() => fetchLogs(false)}
@@ -1087,88 +1100,11 @@ export const Playground: React.FC = () => {
  </button>
  </div>
 
- <div className="overflow-x-auto">
- <table className="w-full text-left text-xs text-ink-soft min-w-[640px]">
- <thead className="bg-surface-sunken text-ink-muted uppercase tracking-wider text-[10px] font-semibold border-b border-line">
- <tr>
- <th className="p-3.5">Masuk Antrean</th>
- <th className="p-3.5">Tujuan</th>
- <th className="p-3.5">Mode / Detail</th>
- <th className="p-3.5">Delay Pacing</th>
- <th className="p-3.5">Status Pengiriman</th>
- </tr>
- </thead>
- <tbody className="divide-y divide-line/60 font-sans">
- {logs.length === 0 ? (
- <tr>
- <td colSpan={5} className="p-8 text-center text-ink-faint">
- Belum ada riwayat pengiriman untuk session ini
- </td>
- </tr>
- ) : (
- logs.map((log) => (
- <tr key={log.id} className="hover:bg-surface-alt/30 transition">
- <td className="p-3.5 whitespace-nowrap text-ink-muted font-mono text-[11px]">{log.timestamp}</td>
- <td className="p-3.5 font-mono text-ink font-medium">+{log.recipient}</td>
- <td className="p-3.5">
- <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-surface-alt text-ink-soft mr-2 uppercase tracking-wide">
- {log.mode}
- </span>
- <span className="text-ink-muted truncate max-w-xs inline-block align-bottom">{log.detail}</span>
- </td>
- <td className="p-3.5 font-mono text-ink-muted">{log.delay}</td>
- <td className="p-3.5 whitespace-nowrap">
-   <div className="inline-flex flex-col items-start gap-0.5">
-   {log.status === 'delivered' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-pine-wash/60 text-pine border border-pine-line/50">
-     <CheckCircle2 className="w-3.5 h-3.5" /> Sampai (Delivered)
-   </span>
- ) : log.status === 'read' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-sea-wash/60 text-sea border border-sea-line/50">
-     <CheckCheck className="w-3.5 h-3.5" /> Dibaca (Read)
-   </span>
- ) : log.status === 'sent' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-sea-wash/60 text-sea border border-sea-line/50">
-     <Send className="w-3.5 h-3.5" /> Terkirim (Sent)
-   </span>
- ) : log.status === 'sending' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-sea-wash/60 text-sea border border-sea-line/50 animate-pulse">
-     <Zap className="w-3.5 h-3.5" /> Sedang Dikirim
-   </span>
- ) : log.status === 'pacing' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-honey-wash/60 text-honey border border-honey-line/50">
-     <Clock className="w-3.5 h-3.5 animate-spin" /> Jeda Anti-Ban (Pacing)
-   </span>
- ) : log.status === 'cancelled' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-surface-sunken text-ink-muted border border-line" title={log.errorDetail || 'Dibatalkan oleh pengguna'}>
-     <XCircle className="w-3.5 h-3.5" /> Dibatalkan
-   </span>
- ) : log.status === 'failed' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-clay-wash/60 text-clay border border-clay-line/50" title={log.errorDetail || 'Pengiriman gagal'}>
-     <AlertTriangle className="w-3.5 h-3.5" /> Gagal
-   </span>
- ) : log.status === 'invalid_number' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-honey-wash/60 text-honey border border-honey-line/50" title={log.errorDetail || 'Nomor tidak valid'}>
-     <AlertTriangle className="w-3.5 h-3.5" /> Nomor Tidak Valid
-   </span>
- ) : log.status === 'not_registered' ? (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-clay-wash/60 text-clay border border-clay-line/50" title={log.errorDetail || 'Tidak terdaftar di WhatsApp'}>
-     <AlertTriangle className="w-3.5 h-3.5" /> Tidak Terdaftar di WA
-   </span>
- ) : (
-   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold bg-honey-wash/60 text-honey border border-honey-line/50">
-     <Clock className="w-3.5 h-3.5" /> Antrean Gateway (Pending)
-   </span>
- )}
-   <JamStatus status={log.status} statusTimes={log.statusTimes} />
-   </div>
- </td>
- </tr>
- ))
- )}
- </tbody>
- </table>
- </div>
+ <QueueTable
+ rows={logs}
+ serverOffsetMs={serverOffsetMs}
+ kosong="Belum ada riwayat pengiriman untuk sesi ini"
+ />
 
  {/* Pagination Controls Riwayat Pesan */}
  <div className="px-4 py-3 bg-surface-sunken border-t border-line flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-ink-muted">
@@ -1187,6 +1123,7 @@ export const Playground: React.FC = () => {
  disabled={historyPage <= 1 || refreshingLogs}
  onClick={() => {
  const p = Math.max(1, historyPage - 1);
+ historyPageRef.current = p;
  setHistoryPage(p);
  fetchLogs(false, p);
  }}
@@ -1204,6 +1141,7 @@ export const Playground: React.FC = () => {
  onClick={() => {
  const maxP = Math.max(1, Math.ceil(historyTotal / historyLimit));
  const p = Math.min(maxP, historyPage + 1);
+ historyPageRef.current = p;
  setHistoryPage(p);
  fetchLogs(false, p);
  }}

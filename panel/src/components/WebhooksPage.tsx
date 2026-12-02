@@ -9,6 +9,7 @@ import {
   apiRotateWebhookSecret, apiGetSessions, type WebhookMatchType,
 } from '../api';
 import { Modal, ConfirmDialog } from './ui/Modal';
+import { salinTeks } from '../lib/salin';
 
 interface WebhookItem {
   id: string;
@@ -328,11 +329,10 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
 
   const salinSecret = async () => {
     if (!secretBaru) return;
-    try {
-      await navigator.clipboard.writeText(secretBaru);
+    if (await salinTeks(secretBaru)) {
       setDisalin(true);
       setTimeout(() => setDisalin(false), 2000);
-    } catch {
+    } else {
       showToast('Gagal menyalin. Salin manual dari kotak di atas', 'error');
     }
   };

@@ -2,10 +2,11 @@ import React, { useState } from 'react';
 import { API_BASE, API_ORIGIN } from '../api';
 import {
  Sliders, BookOpen, Terminal, Copy, Check, Smartphone, MessageSquare,
- Users as UsersIcon, Webhook, Activity, ShieldCheck, Plus, FileText, Send, Eye, ScrollText,
- Cpu, HardDrive, Download, Settings, Layers, Sparkles, CheckCircle2, AlertTriangle, ExternalLink,
- Shield, Server, Network, ShieldAlert, KeyRound, Zap, RefreshCw, Lock as LockIcon, Bot
+ Users as UsersIcon, Webhook, Activity, ShieldCheck, FileText, ScrollText,
+ Cpu, HardDrive, Download, Settings, Layers, Sparkles, CheckCircle2, AlertTriangle, 
+ Server, ShieldAlert, Zap, Lock as LockIcon, Bot
 } from 'lucide-react';
+import { salinTeks } from '../lib/salin';
 
 function getUserApiKey(): string {
  if (typeof window !== 'undefined') {
@@ -519,7 +520,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/auth/google',
-  desc: 'Login atau registrasi otomatis memakai Google OAuth. Domain email dapat dibatasi oleh Administrator.',
+  desc: 'Login atau registrasi otomatis memakai Google OAuth. Kirim `credential` (ID token One Tap) atau `accessToken` (token dari tombol login GIS); backend memverifikasinya ke Google (tanda tangan, Client ID, email terverifikasi). Email/ID mentah di body ditolak. Domain email dapat dibatasi oleh Administrator.',
   auth: 'Publik',
   curl: `curl -s -X POST ${API_BASE}/auth/google \\\n
  -H"Content-Type: application/json" \\\n
@@ -1233,10 +1234,10 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
  method: 'GET',
  path: '/usage',
- desc: 'Cek sisa kuota pengiriman pesan hari ini untuk akun Anda.',
- auth: 'JWT atau X-API-Key',
+ desc: 'Cek kuota akun. Yang ditegakkan adalah quotaLimit per quotaPeriod: lihat usedInPeriod & remainingInPeriod (null untuk admin). quotaResetAt null berarti periode lama sudah lewat dan periode baru mulai saat pesan berikutnya. Field lama tetap ada: usedToday = pesan sejak 00:00 WIB, remaining = remainingInPeriod, quotaPerDay hanya informasi (tidak ditegakkan).',
+ auth: 'X-API-Key',
  curl: `curl -s ${API_BASE}/usage \\\n -H"X-API-Key: ${getUserApiKey()}" | jq .`,
- response: '{"quotaPerDay": 1000,"usedToday": 15,"remaining": 985}',
+ response: '{"quotaPerDay": 1000,"usedToday": 15,"remaining": 6985,"quotaLimit": 7000,"usedInPeriod": 15,"quotaPeriod":"weekly","quotaResetAt":"2026-12-07T03:00:00.000Z","remainingInPeriod": 6985}',
  },
  {
  method: 'GET',
@@ -1295,11 +1296,11 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
  method: 'POST',
  path: '/auth/verify-blast-launch',
- desc: 'Verifikasi handshake dari backend Blast Dashboard. Token langsung dibakar (single-use burned) dan mengembalikan kredensial API key jika PIN benar.',
- auth: 'Publik (Server-to-Server Handshake)',
+ desc: 'Dipanggil halaman masuk Blast Dashboard dengan token dari link akses (persisten, berlaku sampai di-generate ulang) dan PIN 6 angka. Mengembalikan profil + API key bila PIN benar. 5 PIN salah mengunci akun ini 15 menit (429); akun suspended ditolak (403). Kuota memakai nilai efektif.',
+ auth: 'Publik (token link + PIN)',
  curl: `curl -s -X POST ${API_BASE}/auth/verify-blast-launch \\\n -H"Content-Type: application/json" \\\n -d '{"token":"blst_7fa8b9c...","pin":"123456"}' | jq .`,
  body: '{\n"token":"blst_7fa8b9c...",\n"pin":"123456"\n}',
- response: '{"success": true,"user": {"id":"usr_abc","name":"Budi","email":"budi@example.com","role":"user","apiKey":"wa_live_sec_...","quotaPerWeek": 700,"usedInPeriod": 12}}',
+ response: '{"success": true,"user": {"id":"usr_abc","name":"Budi","email":"budi@example.com","role":"user","apiKey":"wa_live_sec_...","quotaPerWeek": 700,"quotaLimit": 700,"usedInPeriod": 12,"quotaPeriod":"weekly","quotaResetAt":"2026-12-07T03:00:00.000Z","remainingInPeriod": 688}}',
  },
  ],
  },
@@ -1514,8 +1515,8 @@ export const Docs: React.FC = () => {
  const [activeSection, setActiveSection] = useState('requirements');
  const [copied, setCopied] = useState<string | null>(null);
 
- const copyCode = (code: string, key: string) => {
- navigator.clipboard.writeText(code);
+ const copyCode = async (code: string, key: string) => {
+ if (!(await salinTeks(code))) return;
  setCopied(key);
  setTimeout(() => setCopied(null), 2000);
  };

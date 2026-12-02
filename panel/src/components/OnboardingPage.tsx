@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Phone, MessageSquare, CalendarDays, ArrowRight, Loader2, AlertCircle, CheckCircle2, SkipForward } from 'lucide-react';
+import { Phone, CalendarDays, ArrowRight, Loader2, AlertCircle, CheckCircle2, SkipForward } from 'lucide-react';
 import { apiUpdateProfilSaya } from '../api';
 
 interface OnboardingPageProps {
@@ -11,6 +11,10 @@ interface OnboardingPageProps {
     usedToday?: number;
     quotaPerWeek?: number;
     usedThisWeek?: number;
+    /** Kuota yang ditegakkan backend (lihat kuotaEfektif di backend). */
+    quotaLimit?: number;
+    usedInPeriod?: number;
+    quotaPeriod?: string;
     phone?: string;
   } | null;
   /** Dipanggil setelah nomor tersimpan atau pengguna melewati langkah ini. */
@@ -39,13 +43,13 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({ user, onSelesai 
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const kuotaHarian = user?.quotaPerDay ?? 0;
-  const kuotaMingguan = user?.quotaPerWeek ?? 0;
-  const dipakaiHariIni = user?.usedToday ?? 0;
-  const dipakaiMingguIni = user?.usedThisWeek ?? 0;
-
-  const sisaHarian = Math.max(kuotaHarian - dipakaiHariIni, 0);
-  const sisaMingguan = Math.max(kuotaMingguan - dipakaiMingguIni, 0);
+  // Hanya kuota yang ditegakkan yang ditampilkan. "Per hari" dulu ikut tampil,
+  // padahal backend tidak pernah membatasi per hari.
+  const batas = user?.quotaLimit ?? user?.quotaPerWeek ?? 0;
+  const dipakai = user?.usedInPeriod ?? user?.usedThisWeek ?? 0;
+  const sisa = Math.max(batas - dipakai, 0);
+  const periode = user?.quotaPeriod || 'weekly';
+  const labelPeriode = periode === 'daily' ? 'Per Hari' : periode === 'monthly' ? 'Per Bulan' : 'Per Minggu';
 
   const simpan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,31 +98,16 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({ user, onSelesai 
             </p>
           </div>
 
-          <div className='grid grid-cols-1 sm:grid-cols-2 gap-3'>
-            <div className='bg-surface-sunken border border-line rounded-md p-4 space-y-2'>
-              <div className='flex items-center gap-2 text-ink-muted'>
-                <MessageSquare size={14} className='text-pine' />
-                <span className='text-[11px] font-semibold uppercase tracking-wider'>Per Hari</span>
-              </div>
-              <div className='text-xl font-semibold text-ink'>{angka(sisaHarian)}</div>
-              <div className='text-[11px] text-ink-muted'>
-                Sisa dari {angka(kuotaHarian)} pesan
-              </div>
+          <div className='bg-surface-sunken border border-line rounded-md p-4 space-y-2'>
+            <div className='flex items-center gap-2 text-ink-muted'>
+              <CalendarDays size={14} className='text-pine' />
+              <span className='text-[11px] font-semibold uppercase tracking-wider'>{labelPeriode}</span>
             </div>
-
-            <div className='bg-surface-sunken border border-line rounded-md p-4 space-y-2'>
-              <div className='flex items-center gap-2 text-ink-muted'>
-                <CalendarDays size={14} className='text-pine' />
-                <span className='text-[11px] font-semibold uppercase tracking-wider'>Per Minggu</span>
-              </div>
-              <div className='text-xl font-semibold text-ink'>{angka(sisaMingguan)}</div>
-              <div className='text-[11px] text-ink-muted'>
-                Sisa dari {angka(kuotaMingguan)} pesan
-              </div>
-            </div>
+            <div className='text-xl font-semibold text-ink'>{angka(sisa)}</div>
+            <div className='text-[11px] text-ink-muted'>Sisa dari {angka(batas)} pesan</div>
           </div>
 
-          {kuotaHarian === 0 && kuotaMingguan === 0 && (
+          {batas === 0 && (
             <div className='p-3 bg-clay-wash/70 border border-clay-line/80 rounded-md flex items-start gap-2 text-xs text-clay-deep'>
               <AlertCircle size={15} className='shrink-0 mt-0.5' />
               <span>
