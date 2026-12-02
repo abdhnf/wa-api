@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import makeWASocket, {
   DisconnectReason,
@@ -964,6 +964,78 @@ export class BaileysEngine {
       console.error(`[BaileysEngine] onWhatsApp error for ${phone}:`, err?.message || err);
       throw new Error(`Cek nomor gagal: ${err?.message || err}`);
     }
+  }
+
+  /**
+   * Cek token kontak tepercaya (tctoken) untuk satu nomor, dari penyimpanan
+   * kunci Baileys. Token diberikan server WhatsApp bila ada hubungan dengan
+   * kontak itu (mis. pernah chat, termasuk di HP sebelum sesi ditautkan);
+   * mengirim pesan ke orang asing tidak menghasilkan token.
+   *
+   * Mengembalikan kapan token berhenti berlaku (ms), null bila tidak punya
+   * token aktif, atau undefined bila sesi tidak aktif (tidak diketahui).
+   * Isi token tidak pernah keluar dari engine.
+   *
+   * Aturan berlaku meniru tc-token-utils Baileys (tidak diekspor paket):
+   * token disimpan per LID bila pemetaannya diketahui, dan dianggap
+   * kedaluwarsa bila lebih tua dari 4 ember × 7 hari.
+   */
+  async cekTokenKontak(sessionId: string, phone: string): Promise<number | null | undefined> {
+    const s = this.active.get(sessionId);
+    const socket: any = s?.socket;
+    if (!socket?.authState?.keys) return undefined;
+    const pnJid = `${phone.replace(/\D/g, '')}@s.whatsapp.net`;
+    let lid: string | null = null;
+    try {
+      lid = (await socket.signalRepository?.lidMapping?.getLIDForPN?.(pnJid)) ?? null;
+    } catch {
+      lid = null;
+    }
+    const kandidat = [lid, pnJid].filter((j): j is string => Boolean(j));
+    let data: Record<string, any> = {};
+    try {
+      data = (await socket.authState.keys.get('tctoken', kandidat)) ?? {};
+    } catch {
+      return undefined;
+    }
+    const EMBER_DETIK = 604_800;
+    const JUMLAH_EMBER = 4;
+    const sekarang = Math.floor(Date.now() / 1000);
+    const batasBawah = (Math.floor(sekarang / EMBER_DETIK) - (JUMLAH_EMBER - 1)) * EMBER_DETIK;
+    let berlakuSampai: number | null = null;
+    for (const jid of kandidat) {
+      const e = data[jid];
+      const ts = Number(e?.timestamp);
+      if (!e?.token?.length || !Number.isFinite(ts) || ts < batasBawah) continue;
+      const sampai = (Math.floor(ts / EMBER_DETIK) + JUMLAH_EMBER) * EMBER_DETIK * 1000;
+      if (berlakuSampai === null || sampai > berlakuSampai) berlakuSampai = sampai;
+    }
+    return berlakuSampai;
+  }
+
+  /**
+   * Jumlah kontak yang punya tctoken aktif di penyimpanan auth sesi ini
+   * (dibaca dari berkas `tctoken-*.json`, aturan kedaluwarsa sama dengan
+   * `cekTokenKontak`). Untuk tampilan panel; tidak membaca isi token selain
+   * panjang dan waktunya. undefined = folder auth tidak ada.
+   */
+  hitungTokenKontak(sessionId: string): number | undefined {
+    const dir = join(SESSIONS_DIR, sessionId);
+    if (!existsSync(dir)) return undefined;
+    const EMBER_DETIK = 604_800;
+    const batasBawah = (Math.floor(Date.now() / 1000 / EMBER_DETIK) - 3) * EMBER_DETIK;
+    let n = 0;
+    for (const f of readdirSync(dir)) {
+      if (!f.startsWith('tctoken-') || f.includes('__index')) continue;
+      try {
+        const e = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+        const panjang = e?.token?.data?.length ?? (typeof e?.token === 'string' ? e.token.length : 0);
+        if (panjang > 0 && Number(e?.timestamp) >= batasBawah) n++;
+      } catch {
+        // berkas rusak/sedang ditulis: lewati
+      }
+    }
+    return n;
   }
 
   /** Callback saat server WA menandai reachout restricted (463) atau capped (475) */

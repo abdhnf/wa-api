@@ -109,7 +109,7 @@ export const sendBulkSchema = z.object({
 /**
  * PATCH /sessions/:id/antiban/settings. Semua field opsional; minimal satu.
  * `config` (penyetelan angka mentah) hanya untuk admin dan selalu berarti
- * preset `custom`. `jamKirim` boleh untuk pemilik sesi.
+ * preset `custom`. `jamKirim` dan `kontakDitandai` boleh untuk pemilik sesi.
  */
 export const antiBanSettingsSchema = z.object({
   preset: z.enum(['strict', 'balanced', 'broadcast', 'custom']).optional(),
@@ -124,9 +124,16 @@ export const antiBanSettingsSchema = z.object({
     pesanSatuanIkut: z.boolean().optional(),
     batasPesanSatuanPerJam: z.number().int().min(0).max(1000).optional(),
   }).strict().optional(),
-}).strict().refine((d) => d.preset !== undefined || d.config !== undefined || d.jamKirim !== undefined, {
-  message: 'Isi minimal salah satu: preset, config, atau jamKirim',
+  // Perlakuan batch bertanda "penerima sudah mengenal nomor ini" (optIn).
+  kontakDitandai: z.enum(['longgar', 'batasUmum']).optional(),
+}).strict().refine((d) => d.preset !== undefined || d.config !== undefined || d.jamKirim !== undefined || d.kontakDitandai !== undefined, {
+  message: 'Isi minimal salah satu: preset, config, jamKirim, atau kontakDitandai',
 });
+
+/** POST /sessions/:id/kontak-dikenal: cek status dikenal sejumlah nomor. */
+export const kontakDikenalSchema = z.object({
+  nomor: z.array(z.string().min(3).max(32)).min(1).max(1000),
+}).strict();
 
 export const loginSchema = z.object({
   email: z.string().email(),

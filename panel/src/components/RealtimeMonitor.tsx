@@ -5,13 +5,14 @@ import {
   Square,
   ShieldCheck, Settings2, ChevronLeft, ChevronRight,
   Info, Timer, Moon, XCircle,
+  UserPlus, Gauge, TrendingUp, MessageCircle, Lock, HeartPulse, Wifi, SunMoon, Eye,
 } from 'lucide-react';
 import { type Session, EMPTY_SESSIONS } from '../dummyData';
 import { QueueTable } from './QueueTable';
 import { adaYangBerjalan, type BarisAntrean } from '../lib/antrean';
 import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiSetJamKirimBypass, apiPatchAntiBanSettings } from '../api';
 import { Toast } from './Toast';
-import { ConfirmDialog } from './ui/Modal';
+import { ConfirmDialog, Modal } from './ui/Modal';
 import { AutoRotateSettings } from './AutoRotateSettings';
 import { AdminCommandCenter } from './AdminCommandCenter';
 
@@ -260,26 +261,158 @@ const NADA_CHIP: Record<Nada, string> = {
   info: 'bg-sea-wash/60 text-sea-deep border-sea-line/60',
 };
 
-/** Satu kartu aturan anti-ban: nama, status singkat, nilai saat ini, penjelasan. */
-const GuardCard: React.FC<{
-  title: string;
-  status?: { label: string; nada: Nada };
-  value: React.ReactNode;
-  nada?: Nada;
-  className?: string;
-  children?: React.ReactNode;
-}> = ({ title, status, value, nada = 'ok', className = '', children }) => (
-  <div className={`p-3.5 bg-surface-sunken border border-line rounded-md flex flex-col gap-1.5 min-w-0 ${className}`}>
-    <div className="flex items-start justify-between gap-2">
-      <span className="text-[11px] font-semibold text-ink-soft leading-snug">{title}</span>
-      {status && (
-        <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${NADA_CHIP[status.nada]}`}>
-          {status.label}
-        </span>
-      )}
-    </div>
-    <div className={`font-mono font-semibold text-sm break-words ${NADA_TEKS[nada]}`}>{value}</div>
+/** Parameter anti-ban yang tampil sebagai satu baris tabel. */
+type IdParamAntiBan =
+  | 'jamKirim' | 'kontakBaru' | 'batasKirim' | 'warmup' | 'rasioBalasan'
+  | 'timelock' | 'pemulihan' | 'reconnect' | 'ritme';
+
+interface BarisParamAntiBan {
+  id: IdParamAntiBan;
+  nama: string;
+  ikon: React.ReactNode;
+  status: { label: string; nada: Nada };
+  nilai: React.ReactNode;
+  /** Satu kalimat; penjelasan lengkap ada di dialog detail. */
+  ringkas: string;
+  /** true = dialog berisi pengaturan (tombol "Atur"), false = hanya keterangan. */
+  bisaAtur: boolean;
+}
+
+const ChipNada: React.FC<{ nada: Nada; children: React.ReactNode }> = ({ nada, children }) => (
+  <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${NADA_CHIP[nada]}`}>
     {children}
+  </span>
+);
+
+/** Baris "label: nilai" di dialog detail. */
+const BarisInfo: React.FC<{ label: string; nilai: React.ReactNode; waspada?: boolean }> = ({ label, nilai, waspada }) => (
+  <div className="flex items-center justify-between gap-3 py-1.5">
+    <dt className="text-ink-muted">{label}</dt>
+    <dd className={`font-mono text-right ${waspada ? 'text-honey-deep font-semibold' : 'text-ink-soft'}`}>{nilai}</dd>
+  </div>
+);
+
+/**
+ * Isian dialog preset Custom. Angka disimpan sebagai TEKS supaya kolom bisa
+ * dikosongkan saat mengetik; dulu `parseInt(...) || 5` langsung mengganti
+ * isian kosong dengan angka bawaan sehingga mengganti "4" menjadi "2" sulit.
+ */
+interface FormCustom {
+  minDelaySec: string;
+  maxDelaySec: string;
+  maxPerMinute: string;
+  maxPerHour: string;
+  maxPerDay: string;
+  maxIdenticalMessages: string;
+  kontakBaruPerHari: string;
+  kontakBaruPerJam: string;
+  jamAktif: boolean;
+  jamMulai: string;
+  jamSelesai: string;
+  replyRatioEnabled: boolean;
+  minRatioPercent: string;
+  minMessagesBeforeEnforce: string;
+  cooldownHours: string;
+}
+type KolomAngkaCustom = Exclude<keyof FormCustom, 'jamAktif' | 'replyRatioEnabled'>;
+
+/** Isi form dari config yang berlaku (atau preset); nilai kosong memakai `cadangan`. */
+function formDariConfig(rl: any = {}, kb: any = {}, rr: any = {}, cadangan?: FormCustom): FormCustom {
+  const t = (v: unknown, c: string) => (v === undefined || v === null || v === '' ? c : String(v));
+  const c = cadangan;
+  const jam = rl.jamKirim === undefined ? undefined : rl.jamKirim;
+  return {
+    minDelaySec: t(rl.minDelayMs != null ? rl.minDelayMs / 1000 : undefined, c?.minDelaySec ?? '10'),
+    maxDelaySec: t(rl.maxDelayMs != null ? rl.maxDelayMs / 1000 : undefined, c?.maxDelaySec ?? '30'),
+    maxPerMinute: t(rl.maxPerMinute, c?.maxPerMinute ?? '4'),
+    maxPerHour: t(rl.maxPerHour, c?.maxPerHour ?? '120'),
+    maxPerDay: t(rl.maxPerDay, c?.maxPerDay ?? '600'),
+    maxIdenticalMessages: t(rl.maxIdenticalMessages, c?.maxIdenticalMessages ?? '2'),
+    kontakBaruPerHari: t(kb.maxPerHari, c?.kontakBaruPerHari ?? '80'),
+    kontakBaruPerJam: t(kb.maxPerJam, c?.kontakBaruPerJam ?? '15'),
+    jamAktif: jam === undefined ? (c?.jamAktif ?? true) : Boolean(jam),
+    jamMulai: t(jam?.mulai, c?.jamMulai ?? '7'),
+    jamSelesai: t(jam?.selesai, c?.jamSelesai ?? '21'),
+    replyRatioEnabled: rr.enabled === undefined ? (c?.replyRatioEnabled ?? true) : rr.enabled !== false,
+    minRatioPercent: t(rr.minRatio != null ? Math.round(rr.minRatio * 100) : undefined, c?.minRatioPercent ?? '10'),
+    minMessagesBeforeEnforce: t(rr.minMessagesBeforeEnforce, c?.minMessagesBeforeEnforce ?? '5'),
+    cooldownHours: t(rr.cooldownHoursOnViolation, c?.cooldownHours ?? '24'),
+  };
+}
+
+/** Pesan kesalahan per kolom; objek kosong = valid. Backend menerima angka mentah, jadi dijaga di sini. */
+function validasiFormCustom(f: FormCustom): Partial<Record<KolomAngkaCustom, string>> {
+  const e: Partial<Record<KolomAngkaCustom, string>> = {};
+  const n = (k: KolomAngkaCustom) => (f[k].trim() === '' ? NaN : Number(f[k].replace(',', '.')));
+  const cek = (k: KolomAngkaCustom, min: number, maks: number, bulat = true) => {
+    const v = n(k);
+    if (!Number.isFinite(v)) e[k] = 'Wajib diisi';
+    else if (bulat && !Number.isInteger(v)) e[k] = 'Harus bilangan bulat';
+    else if (v < min || v > maks) e[k] = `Antara ${min.toLocaleString('id-ID')}–${maks.toLocaleString('id-ID')}`;
+  };
+  cek('minDelaySec', 0.5, 60, false);
+  cek('maxDelaySec', 1, 120, false);
+  if (!e.minDelaySec && !e.maxDelaySec && n('maxDelaySec') < n('minDelaySec')) e.maxDelaySec = 'Tidak boleh lebih kecil dari jeda minimum';
+  cek('maxPerMinute', 1, 60);
+  cek('maxPerHour', 1, 5000);
+  cek('maxPerDay', 1, 20000);
+  if (!e.maxPerMinute && !e.maxPerHour && n('maxPerHour') < n('maxPerMinute')) e.maxPerHour = 'Tidak boleh lebih kecil dari batas per menit';
+  if (!e.maxPerHour && !e.maxPerDay && n('maxPerDay') < n('maxPerHour')) e.maxPerDay = 'Tidak boleh lebih kecil dari batas per jam';
+  cek('maxIdenticalMessages', 1, 20);
+  cek('kontakBaruPerHari', 0, 1000);
+  cek('kontakBaruPerJam', 0, 200);
+  if (!e.kontakBaruPerHari && !e.kontakBaruPerJam && n('kontakBaruPerJam') > n('kontakBaruPerHari')) e.kontakBaruPerJam = 'Tidak boleh lebih besar dari batas per 24 jam';
+  if (f.jamAktif) {
+    cek('jamMulai', 0, 23);
+    cek('jamSelesai', 1, 24);
+    if (!e.jamMulai && !e.jamSelesai && n('jamMulai') === n('jamSelesai')) e.jamSelesai = 'Jam selesai harus berbeda dari jam mulai';
+  }
+  if (f.replyRatioEnabled) {
+    cek('minMessagesBeforeEnforce', 1, 50);
+    cek('minRatioPercent', 0, 100);
+    cek('cooldownHours', 1, 168);
+  }
+  return e;
+}
+
+/** Kolom angka dengan satuan, keterangan, dan pesan kesalahan. */
+const KolomAngka: React.FC<{
+  id: string;
+  label: string;
+  satuan: string;
+  value: string;
+  onChange: (v: string) => void;
+  hint?: string;
+  error?: string;
+  desimal?: boolean;
+  disabled?: boolean;
+}> = ({ id, label, satuan, value, onChange, hint, error, desimal, disabled }) => (
+  <div className="min-w-0">
+    <label htmlFor={id} className="block text-[11px] font-semibold text-ink-soft mb-1">{label}</label>
+    <div
+      className={`flex items-stretch rounded-md border bg-surface overflow-hidden transition ${
+        error ? 'border-clay focus-within:ring-1 focus-within:ring-clay/40' : 'border-line focus-within:border-pine'
+      } ${disabled ? 'opacity-50' : ''}`}
+    >
+      <input
+        id={id}
+        type="text"
+        inputMode={desimal ? 'decimal' : 'numeric'}
+        autoComplete="off"
+        value={value}
+        disabled={disabled}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error || hint ? `${id}-ket` : undefined}
+        onChange={(e) => onChange(e.target.value.replace(desimal ? /[^\d.,]/g : /\D/g, ''))}
+        className="min-w-0 flex-1 bg-transparent px-2.5 py-2 text-sm font-mono text-ink focus:outline-none disabled:cursor-not-allowed"
+      />
+      <span className="flex items-center px-2.5 text-[11px] text-ink-muted bg-surface-sunken border-l border-line whitespace-nowrap">{satuan}</span>
+    </div>
+    {(error || hint) && (
+      <p id={`${id}-ket`} className={`mt-1 text-[10.5px] leading-snug ${error ? 'text-clay font-medium' : 'text-ink-faint'}`}>
+        {error || hint}
+      </p>
+    )}
   </div>
 );
 
@@ -360,22 +493,12 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
 
   // State Preset & Konfigurasi Anti-Ban Dinamis
   const [activePreset, setActivePreset] = useState<string>('balanced');
-  const [customForm, setCustomForm] = useState({
-    minDelaySec: 10,
-    maxDelaySec: 30,
-    maxPerMinute: 4,
-    maxPerHour: 120,
-    maxPerDay: 600,
-    maxIdenticalMessages: 2,
-    kontakBaruPerHari: 80,
-    kontakBaruPerJam: 15,
-    jamMulai: 7,
-    jamSelesai: 21,
-    replyRatioEnabled: true,
-    minRatioPercent: 10,
-    minMessagesBeforeEnforce: 5,
-    cooldownHours: 24,
-  });
+  const [customForm, setCustomForm] = useState<FormCustom>(() => formDariConfig());
+  /** true setelah tombol Simpan ditekan sekali: kesalahan baru ditampilkan sejak itu atau saat kolom disentuh. */
+  const [customDicoba, setCustomDicoba] = useState(false);
+  const [customDisentuh, setCustomDisentuh] = useState<Set<string>>(new Set());
+  /** Preset yang terakhir dipakai lewat tombol "Mulai dari preset". */
+  const [customDari, setCustomDari] = useState<'strict' | 'balanced' | 'broadcast' | null>(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [savingAntiBan, setSavingAntiBan] = useState(false);
   const [resettingCooldown, setResettingCooldown] = useState(false);
@@ -492,27 +615,8 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         if (ab?.antiBan) {
           setAntiBanData(ab.antiBan);
           if (ab.antiBan.preset) setActivePreset(ab.antiBan.preset);
-          if (ab.antiBan.currentConfig) {
-            const rl = ab.antiBan.currentConfig.rateLimiter || {};
-            const rr = ab.antiBan.currentConfig.replyRatio || {};
-            const kb = ab.antiBan.kontakBaru?.config || {};
-            setCustomForm({
-              minDelaySec: (rl.minDelayMs || 10000) / 1000,
-              maxDelaySec: (rl.maxDelayMs || 30000) / 1000,
-              maxPerMinute: rl.maxPerMinute || 4,
-              maxPerHour: rl.maxPerHour || 120,
-              maxPerDay: rl.maxPerDay || 600,
-              maxIdenticalMessages: rl.maxIdenticalMessages || 2,
-              kontakBaruPerHari: kb.maxPerHari ?? 80,
-              kontakBaruPerJam: kb.maxPerJam ?? 15,
-              jamMulai: rl.jamKirim?.mulai ?? 7,
-              jamSelesai: rl.jamKirim?.selesai ?? 21,
-              replyRatioEnabled: rr.enabled !== false,
-              minRatioPercent: Math.round((rr.minRatio ?? 0.1) * 100),
-              minMessagesBeforeEnforce: rr.minMessagesBeforeEnforce ?? 5,
-              cooldownHours: rr.cooldownHoursOnViolation ?? 24,
-            });
-          }
+          // Form Custom TIDAK diisi di sini: polling 3 detik akan menimpa angka
+          // yang sedang diketik. Form diisi saat dialog dibuka (bukaFormCustom).
         }
       } catch {}
 
@@ -570,13 +674,23 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
     }
   };
 
+  /** Buka dialog Custom dengan angka yang sedang berlaku. Preset baru ditandai Custom setelah disimpan. */
+  const bukaFormCustom = () => {
+    const cfg = antiBanData?.currentConfig || {};
+    setCustomForm(formDariConfig(cfg.rateLimiter || {}, antiBanData?.kontakBaru?.config || {}, cfg.replyRatio || {}));
+    setCustomDicoba(false);
+    setCustomDisentuh(new Set());
+    setCustomDari(null);
+    setShowConfigModal(true);
+  };
+
   const handleSelectPreset = async (presetId: string) => {
     if (!selectedSessionId) return;
-    setActivePreset(presetId);
     if (presetId === 'custom') {
-      setShowConfigModal(true);
+      bukaFormCustom();
       return;
     }
+    setActivePreset(presetId);
     setSavingAntiBan(true);
     try {
       const res = await apiUpdateAntiBan(selectedSessionId, { preset: presetId });
@@ -592,29 +706,37 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   const handleSaveCustomConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSessionId) return;
+    setCustomDicoba(true);
+    if (Object.keys(validasiFormCustom(customForm)).length > 0) {
+      // Bawa kolom pertama yang salah ke layar (penting di HP).
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('#form-custom [aria-invalid="true"]')?.focus());
+      return;
+    }
+    const num = (v: string) => Number(v.replace(',', '.'));
     setSavingAntiBan(true);
     try {
       const payload = {
         preset: 'custom',
         config: {
           rateLimiter: {
-            minDelayMs: Math.round(Number(customForm.minDelaySec) * 1000),
-            maxDelayMs: Math.round(Number(customForm.maxDelaySec) * 1000),
-            maxPerMinute: Number(customForm.maxPerMinute),
-            maxPerHour: Number(customForm.maxPerHour),
-            maxPerDay: Number(customForm.maxPerDay),
-            maxIdenticalMessages: Number(customForm.maxIdenticalMessages),
-            jamKirim: { mulai: Number(customForm.jamMulai), selesai: Number(customForm.jamSelesai) },
+            minDelayMs: Math.round(num(customForm.minDelaySec) * 1000),
+            maxDelayMs: Math.round(num(customForm.maxDelaySec) * 1000),
+            maxPerMinute: num(customForm.maxPerMinute),
+            maxPerHour: num(customForm.maxPerHour),
+            maxPerDay: num(customForm.maxPerDay),
+            maxIdenticalMessages: num(customForm.maxIdenticalMessages),
+            // null = tanpa batas jam kirim.
+            jamKirim: customForm.jamAktif ? { mulai: num(customForm.jamMulai), selesai: num(customForm.jamSelesai) } : null,
           },
           kontakBaru: {
-            maxPerHari: Number(customForm.kontakBaruPerHari),
-            maxPerJam: Number(customForm.kontakBaruPerJam),
+            maxPerHari: num(customForm.kontakBaruPerHari),
+            maxPerJam: num(customForm.kontakBaruPerJam),
           },
           replyRatio: {
             enabled: Boolean(customForm.replyRatioEnabled),
-            minRatio: Number(customForm.minRatioPercent) / 100,
-            minMessagesBeforeEnforce: Number(customForm.minMessagesBeforeEnforce),
-            cooldownHoursOnViolation: Number(customForm.cooldownHours),
+            minRatio: num(customForm.minRatioPercent) / 100,
+            minMessagesBeforeEnforce: num(customForm.minMessagesBeforeEnforce),
+            cooldownHoursOnViolation: num(customForm.cooldownHours),
           },
         },
       };
@@ -698,6 +820,29 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
       showToast(`Gagal menyimpan jam kirim: ${err.message}`, 'error');
     } finally {
       setSavingJam(false);
+    }
+  };
+
+  const [savingKontakDitandai, setSavingKontakDitandai] = useState(false);
+  /** Parameter anti-ban yang dialog detailnya sedang terbuka. */
+  const [paramDetail, setParamDetail] = useState<IdParamAntiBan | null>(null);
+  const simpanKontakDitandai = async (mode: 'longgar' | 'batasUmum') => {
+    const sebelum = antiBanData?.kontakBaru?.modeDitandai ?? 'longgar';
+    if (!selectedSessionId || sebelum === mode) return;
+    const pasang = (m: string) =>
+      setAntiBanData((prev: any) => (prev?.kontakBaru ? { ...prev, kontakBaru: { ...prev.kontakBaru, modeDitandai: m } } : prev));
+    // Langsung tampil terpilih; dikembalikan bila penyimpanan gagal.
+    pasang(mode);
+    setSavingKontakDitandai(true);
+    try {
+      await apiPatchAntiBanSettings(selectedSessionId, { kontakDitandai: mode });
+      showToast(mode === 'longgar' ? 'Batch bertanda kini dilonggarkan 3× kuota kontak baru.' : 'Batch bertanda kini ikut batas umum sesi.');
+      fetchQueue();
+    } catch (err: any) {
+      pasang(sebelum);
+      showToast(`Gagal menyimpan: ${err.message}`, 'error');
+    } finally {
+      setSavingKontakDitandai(false);
     }
   };
 
@@ -885,6 +1030,410 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   const nomorBaru = ab?.numberProfile === 'fresh';
   const sanksi = (kb?.sanksi7Hari?.['463'] || 0) + (kb?.sanksi7Hari?.['475'] || 0);
 
+  const rlCfg = ab?.currentConfig?.rateLimiter;
+  const jedaLabel = `${Math.round((rlCfg?.minDelayMs || 10000) / 1000)}–${Math.round((rlCfg?.maxDelayMs || 30000) / 1000)} dtk`;
+  const batasKirimHabis = Boolean(ab?.rateLimiter && rlCfg && (ab.rateLimiter.lastHour >= rlCfg.maxPerHour || ab.rateLimiter.lastDay >= rlCfg.maxPerDay));
+  const warmupHabis = Boolean(ab?.warmup && !warmupLulus && ab.warmup.todayLimit > 0 && ab.warmup.todaySent >= ab.warmup.todayLimit);
+  const reconnectPersen = Math.round((ab?.reconnectMultiplier ?? 1) * 100);
+
+  const barisParam: BarisParamAntiBan[] = ab ? [
+    {
+      id: 'jamKirim',
+      nama: 'Jam kirim',
+      ikon: <Moon size={14} />,
+      status: !jendela
+        ? { label: 'Tanpa batas', nada: 'info' }
+        : bypassJamKirim
+          ? { label: 'Diabaikan', nada: 'wait' }
+          : jamKirimTutup
+            ? { label: 'Tutup', nada: 'info' }
+            : { label: 'Buka', nada: 'ok' },
+      nilai: jendela
+        ? <>{jam2(jendela.mulai)}–{jam2(jendela.selesai)} {zona} <span className="text-ink-faint font-normal">· {jendelaKhusus ? 'khusus sesi' : 'preset'}</span></>
+        : 'Tanpa batas',
+      ringkas: bypassJamKirim
+        ? 'Blast tetap dikirim di luar jam. Matikan lagi setelah selesai.'
+        : jamKirimTutup
+          ? `Blast ditahan, lanjut otomatis ${formatDuration(ab.jamKirim.msSampaiBuka)} lagi.`
+          : 'Di luar jam ini blast ditahan; chatbot & inbox tetap jalan.',
+      bisaAtur: true,
+    },
+    {
+      id: 'kontakBaru',
+      nama: 'Kuota kontak baru',
+      ikon: <UserPlus size={14} />,
+      status: !kb
+        ? { label: '-', nada: 'info' }
+        : kb.enabled === false
+          ? { label: 'Nonaktif', nada: 'info' }
+          : kb.blokirStopSampai
+            ? { label: 'Dihentikan', nada: 'warn' }
+            : kontakBaruHabis
+              ? { label: 'Habis', nada: 'wait' }
+              : { label: 'Tersedia', nada: 'ok' },
+      nilai: kb ? `${kb.terpakaiHari}/${kb.anggaranHari} hari · ${kb.terpakaiJam}/${kb.anggaranJam} jam` : '-',
+      ringkas: `Batch bertanda: ${(kb?.modeDitandai ?? 'longgar') === 'batasUmum' ? 'ikut batas umum' : `dilonggarkan ${kb?.kaliDitandai ?? 3}×`}. Dikenal: ${kb?.kontakDikenal ?? 0} pernah chat, ${kb?.kontakBerToken ?? '-'} ber-token.`,
+      bisaAtur: true,
+    },
+    {
+      id: 'batasKirim',
+      nama: 'Batas kirim',
+      ikon: <Gauge size={14} />,
+      status: batasKirimHabis ? { label: 'Habis', nada: 'wait' } : { label: 'Tersedia', nada: 'ok' },
+      nilai: ab.rateLimiter ? `${ab.rateLimiter.lastHour}/${rlCfg?.maxPerHour ?? '-'} jam · ${ab.rateLimiter.lastDay}/${rlCfg?.maxPerDay ?? '-'} hari` : '-',
+      ringkas: `Jeda acak ${jedaLabel} antar pesan blast.`,
+      bisaAtur: isAdmin,
+    },
+    {
+      id: 'warmup',
+      nama: 'Pemanasan nomor',
+      ikon: <TrendingUp size={14} />,
+      status: warmupLulus
+        ? { label: 'Selesai', nada: 'ok' }
+        : warmupHabis
+          ? { label: 'Kuota hari ini habis', nada: 'wait' }
+          : { label: nomorBaru ? 'Nomor baru' : 'Berjalan', nada: 'wait' },
+      nilai: ab.warmup
+        ? warmupLulus ? 'Selesai' : `Hari ${ab.warmup.day}/${ab.warmup.totalDays} · ${ab.warmup.todaySent}/${ab.warmup.todayLimit} pesan`
+        : '-',
+      ringkas: warmupLulus ? 'Batas harian ikut preset.' : 'Kuota harian naik bertahap.',
+      bisaAtur: false,
+    },
+    {
+      id: 'rasioBalasan',
+      nama: 'Rasio balasan',
+      ikon: <MessageCircle size={14} />,
+      status: rrNonaktif
+        ? { label: 'Nonaktif', nada: 'info' }
+        : cooldownCount > 0
+          ? { label: `${cooldownCount} tertahan`, nada: 'wait' }
+          : { label: 'Normal', nada: 'ok' },
+      nilai: rrNonaktif
+        ? 'Tidak dicek'
+        : ab.replyRatio
+          ? `${Math.round(ab.replyRatio.globalRatio * 100)}% (${ab.replyRatio.globalReceived}/${ab.replyRatio.globalSent})`
+          : '0% (0/0)',
+      ringkas: rrNonaktif ? 'Tidak dicek di preset ini.' : 'Kontak yang tidak membalas ditahan sementara.',
+      bisaAtur: cooldownCount > 0,
+    },
+    {
+      id: 'timelock',
+      nama: 'Pembatasan WhatsApp (463)',
+      ikon: <Lock size={14} />,
+      status: timelockAktif ? { label: 'Aktif', nada: 'warn' } : { label: 'Normal', nada: 'ok' },
+      nilai: timelockAktif ? 'Kontak baru dibekukan' : `${sanksi} sanksi (7 hari)`,
+      ringkas: 'Saat 463/475, hanya kontak dikenal yang dikirimi.',
+      bisaAtur: false,
+    },
+    {
+      id: 'pemulihan',
+      nama: 'Pemulihan pasca-blokir',
+      ikon: <HeartPulse size={14} />,
+      status: pemulihanAktif ? { label: 'Berjalan', nada: 'wait' } : { label: 'Normal', nada: 'ok' },
+      nilai: pemulihanAktif ? `Pemulihan: ${ab.recovery?.banType || 'aktif'}` : 'Tidak ada',
+      ringkas: 'Istirahat 24 jam, lalu mulai dari 10% kuota.',
+      bisaAtur: false,
+    },
+    {
+      id: 'reconnect',
+      nama: 'Pelambatan setelah reconnect',
+      ikon: <Wifi size={14} />,
+      status: reconnectPersen < 100 ? { label: 'Melambat', nada: 'wait' } : { label: 'Normal', nada: 'ok' },
+      nilai: `${reconnectPersen}% kecepatan`,
+      ringkas: 'Laju naik bertahap setelah koneksi pulih.',
+      bisaAtur: false,
+    },
+    {
+      id: 'ritme',
+      nama: 'Ritme jam',
+      ikon: <SunMoon size={14} />,
+      status: { label: 'Otomatis', nada: 'info' },
+      nilai: `×${Number(ab.circadianMultiplier ?? 1).toFixed(2)} jeda`,
+      ringkas: 'Jeda sedikit lebih panjang di luar jam sibuk.',
+      bisaAtur: false,
+    },
+  ] : [];
+  const detailAktif = barisParam.find((b) => b.id === paramDetail) || null;
+
+  /** Isi dialog detail: penjelasan lengkap + pengaturan parameter itu. */
+  const isiDetailParam = (id: IdParamAntiBan): React.ReactNode => {
+    const paragraf = 'text-[12px] text-ink-muted leading-relaxed';
+    const daftar = 'divide-y divide-line/70 text-[12px] border-y border-line/70';
+    const tombolSekunder = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold border border-line-strong text-ink-soft bg-surface hover:bg-surface-alt transition cursor-pointer disabled:opacity-50';
+    switch (id) {
+      case 'jamKirim':
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              {bypassJamKirim
+                ? 'Pesan massal tetap dikirim di luar jam kirim. Batas kirim, kuota kontak baru, dan pemanasan tetap berlaku. Pesan larut malam lebih sering dilaporkan sebagai spam, jadi matikan lagi setelah selesai.'
+                : 'Di luar jam ini pesan massal (batch) ditahan dan lanjut otomatis saat jam kirim dibuka. Balasan chatbot & inbox tidak ikut ditahan.'}
+            </p>
+            <dl className={daftar}>
+              <BarisInfo label="Jendela berlaku" nilai={jendela ? `${jam2(jendela.mulai)}–${jam2(jendela.selesai)} ${zona}` : 'Tanpa batas'} />
+              <BarisInfo label="Sumber" nilai={jendelaKhusus ? 'Khusus sesi ini' : 'Preset'} />
+              {ab?.jamKirim?.jendelaPreset && (
+                <BarisInfo label="Bawaan preset" nilai={`${jam2(ab.jamKirim.jendelaPreset.mulai)}–${jam2(ab.jamKirim.jendelaPreset.selesai)}`} />
+              )}
+              {jendela && (
+                <BarisInfo
+                  label="Saat ini"
+                  nilai={bypassJamKirim ? 'Diabaikan' : jamKirimTutup ? `Tutup · buka ${formatDuration(ab.jamKirim.msSampaiBuka)} lagi` : 'Buka'}
+                  waspada={bypassJamKirim}
+                />
+              )}
+              {jendela && (
+                <BarisInfo
+                  label="Pesan satuan (OTP, notifikasi)"
+                  nilai={pesanSatuanIkut ? 'Ikut ditahan' : `Tetap jalan, maks. ${batasSatuan}/jam${jamKirimTutup ? ` (terpakai ${satuanTerpakai})` : ''}`}
+                />
+              )}
+            </dl>
+            {jendela && (
+              <label className={`flex items-center justify-between gap-3 rounded-md border p-3 cursor-pointer ${bypassJamKirim ? 'bg-honey-wash/40 border-honey-line/70' : 'bg-surface-sunken border-line'}`}>
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold text-ink">Abaikan jam kirim</span>
+                  <span className="block text-[11px] text-ink-muted leading-snug">Untuk keadaan mendesak. Minta konfirmasi sebelum dinyalakan.</span>
+                </span>
+                <Toggle
+                  label="Abaikan jam kirim"
+                  checked={bypassJamKirim}
+                  disabled={savingBypass || !selectedSessionId}
+                  onChange={(v) => (v ? setConfirmBypass(true) : simpanBypass(false))}
+                />
+              </label>
+            )}
+            <button type="button" onClick={bukaPengaturanJam} disabled={!selectedSessionId} className={`${tombolSekunder} w-full sm:w-auto`}>
+              <Settings2 size={13} />
+              Ubah jam & aturan pesan satuan
+            </button>
+          </div>
+        );
+      case 'kontakBaru':
+        if (!kb) return null;
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              <strong className="text-ink-soft">Kontak baru</strong> = nomor yang belum dikenal sistem: belum pernah mengirim pesan ke nomor ini
+              dan tidak punya token kontak tepercaya dari WhatsApp (mis. pernah chat di HP sebelum nomor ditautkan).
+              WhatsApp paling ketat mengawasi pesan ke kontak baru, jadi jumlahnya dibatasi. Kuota mengecil kalau nomor
+              masih muda, tingkat balasan rendah, atau banyak yang memblokir. Kontak yang membalas dalam 72 jam tidak dihitung lagi.
+            </p>
+            <dl className={daftar}>
+              <BarisInfo label="Terpakai 24 jam" nilai={`${kb.terpakaiHari} / ${kb.anggaranHari}`} waspada={kontakBaruHabis} />
+              <BarisInfo label="Terpakai 1 jam" nilai={`${kb.terpakaiJam} / ${kb.anggaranJam}`} waspada={kontakBaruHabis} />
+              <BarisInfo label="Pengali umur nomor" nilai={`×${Number(kb.faktor?.umur ?? 1).toFixed(2)}`} />
+              <BarisInfo label="Pengali reputasi" nilai={`×${Number(kb.faktor?.reputasi ?? 1).toFixed(2)}`} waspada={Number(kb.faktor?.reputasi ?? 1) < 1} />
+              <BarisInfo label="Tingkat balasan (1-7 hari)" nilai={kb.faktor?.rasioBalasan == null ? '-' : `${Math.round(kb.faktor.rasioBalasan * 100)}% dari ${kb.faktor.sampel}`} />
+              <BarisInfo label="Dikenal: pernah chat ke nomor ini" nilai={kb.kontakDikenal ?? 0} />
+              <BarisInfo label="Dikenal: punya token WhatsApp" nilai={kb.kontakBerToken ?? '-'} />
+              <BarisInfo label="Pemblokir baru (24 jam)" nilai={`+${kb.kenaikanBlokir24Jam ?? 0}`} waspada={(kb.kenaikanBlokir24Jam ?? 0) > 0} />
+              <BarisInfo label="Error 463 / 475 (7 hari)" nilai={`${kb.sanksi7Hari?.['463'] || 0} / ${kb.sanksi7Hari?.['475'] || 0}`} waspada={sanksi > 0} />
+            </dl>
+            <p className="text-[11px] text-ink-faint leading-relaxed">
+              Kedua daftar &ldquo;dikenal&rdquo; bisa tumpang tindih: kebanyakan kontak yang pernah chat juga punya token. Kontak yang ada
+              di salah satunya tidak memakai kuota kontak baru.
+            </p>
+            {(kb.faktor?.peringatan || kb.blokirStopSampai) && (
+              <div className="flex items-start gap-1.5 text-[12px] text-honey-deep leading-relaxed">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                <span>
+                  {kb.blokirStopSampai
+                    ? `Pesan ke kontak baru dihentikan sampai ${new Date(kb.blokirStopSampai).toLocaleString('id-ID')} karena lonjakan blokir.`
+                    : kb.faktor.peringatan}
+                </span>
+              </div>
+            )}
+            <fieldset className="space-y-2" disabled={savingKontakDitandai}>
+              <legend className="text-xs font-semibold text-ink mb-1.5">
+                Batch bertanda &ldquo;penerima sudah mengenal nomor ini&rdquo;
+              </legend>
+              {[
+                {
+                  id: 'longgar',
+                  label: `Dilonggarkan ${kb.kaliDitandai ?? 3}×`,
+                  ket: `Penerima yang belum dikenal sistem boleh dikirimi ${kb.kaliDitandai ?? 3}× kuota kontak baru. Kalau tanda ternyata keliru, kerusakan tetap terbatas.`,
+                },
+                {
+                  id: 'batasUmum',
+                  label: 'Ikut batas umum sesi',
+                  ket: 'Tidak memakai kuota kontak baru, hanya batas kirim per menit/jam/hari. Paling cepat; risiko pembatasan atau blokir ditanggung yang menandai.',
+                },
+              ].map((o) => {
+                const dipilih = (kb.modeDitandai ?? 'longgar') === o.id;
+                return (
+                  <label
+                    key={o.id}
+                    className={`flex items-start gap-2.5 rounded-md border p-2.5 text-[12px] cursor-pointer has-[:disabled]:cursor-wait ${
+                      dipilih ? 'border-pine-line bg-pine-wash/40' : 'border-line hover:border-line-strong'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="kontak-ditandai"
+                      value={o.id}
+                      checked={dipilih}
+                      onChange={() => simpanKontakDitandai(o.id as 'longgar' | 'batasUmum')}
+                      className="mt-0.5 accent-pine"
+                    />
+                    <span className="leading-relaxed text-ink-muted">
+                      <strong className="block text-ink-soft">{o.label}</strong>
+                      {o.ket}
+                    </span>
+                  </label>
+                );
+              })}
+              {kb.kelonggaran && !kb.kelonggaran.aktif && (
+                <div className="flex items-start gap-1.5 text-[12px] text-honey-deep leading-relaxed">
+                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                  <span>
+                    {kb.kelonggaran.alasan}
+                    {kb.kelonggaran.dicabutSampai && ` (sampai ${new Date(kb.kelonggaran.dicabutSampai).toLocaleString('id-ID')})`}.
+                    {' '}Sementara ini batch bertanda memakai kuota kontak baru biasa.
+                  </span>
+                </div>
+              )}
+            </fieldset>
+          </div>
+        );
+      case 'batasKirim':
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              Jeda acak antar pesan blast, termasuk indikator &ldquo;sedang mengetik&rdquo;. Kalau batas per jam atau per hari tercapai,
+              antrean ditahan sampai kuotanya pulih lalu lanjut otomatis.
+            </p>
+            <dl className={daftar}>
+              <BarisInfo label="Jeda antar pesan" nilai={jedaLabel} />
+              <BarisInfo label="Maks. per menit" nilai={rlCfg?.maxPerMinute ?? '-'} />
+              <BarisInfo label="Terpakai 1 jam" nilai={`${ab?.rateLimiter?.lastHour ?? 0} / ${rlCfg?.maxPerHour ?? '-'}`} waspada={batasKirimHabis} />
+              <BarisInfo label="Terpakai 24 jam" nilai={`${ab?.rateLimiter?.lastDay ?? 0} / ${rlCfg?.maxPerDay ?? '-'}`} waspada={batasKirimHabis} />
+            </dl>
+            {isAdmin ? (
+              <button type="button" onClick={() => handleSelectPreset('custom')} disabled={!selectedSessionId} className={`${tombolSekunder} w-full sm:w-auto`}>
+                <Settings2 size={13} />
+                Atur angka (preset Custom)
+              </button>
+            ) : (
+              <p className="text-[11px] text-ink-faint">Angka mengikuti preset. Ganti preset di atas tabel untuk mengubahnya.</p>
+            )}
+          </div>
+        );
+      case 'warmup':
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              {warmupLulus
+                ? 'Pemanasan selesai; batas harian mengikuti preset. Kalau nomor tidak aktif 72 jam, pemanasan diulang dari pertengahan.'
+                : `Kuota harian naik bertahap selama ${ab?.warmup?.totalDays || 14} hari. Hari 1–2 hanya boleh ke kontak yang pernah mengirim pesan. Nomor lama (profil mature) dianggap sudah lulus.`}
+            </p>
+            <dl className={daftar}>
+              <BarisInfo label="Profil nomor" nilai={nomorBaru ? 'Baru (fresh)' : 'Lama (mature)'} />
+              {ab?.warmup && !warmupLulus && <BarisInfo label="Hari ke" nilai={`${ab.warmup.day} / ${ab.warmup.totalDays}`} />}
+              {ab?.warmup && !warmupLulus && <BarisInfo label="Pesan hari ini" nilai={`${ab.warmup.todaySent} / ${ab.warmup.todayLimit}`} waspada={warmupHabis} />}
+            </dl>
+            <p className="text-[11px] text-ink-faint">Profil nomor diubah di halaman Sesi (detail sesi).</p>
+          </div>
+        );
+      case 'rasioBalasan':
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              {rrNonaktif
+                ? 'Preset ini dipakai untuk pengumuman satu arah, jadi kontak yang tidak membalas tidak ditahan. Pengaman kontak baru tetap berjalan.'
+                : `Mencegah pola kirim satu arah. Kalau kontak tidak membalas setelah ${ab?.currentConfig?.replyRatio?.minMessagesBeforeEnforce || 5} pesan, pengiriman ke kontak itu ditahan sementara (cooldown).`}
+            </p>
+            {!rrNonaktif && (
+              <dl className={daftar}>
+                <BarisInfo label="Rasio keseluruhan" nilai={ab?.replyRatio ? `${Math.round(ab.replyRatio.globalRatio * 100)}%` : '0%'} />
+                <BarisInfo label="Balasan / kirim" nilai={ab?.replyRatio ? `${ab.replyRatio.globalReceived} / ${ab.replyRatio.globalSent}` : '0 / 0'} />
+                <BarisInfo label="Kontak tertahan" nilai={cooldownCount} waspada={cooldownCount > 0} />
+              </dl>
+            )}
+            {cooldownCount > 0 && (
+              <button
+                type="button"
+                onClick={handleResetCooldown}
+                disabled={resettingCooldown || !selectedSessionId}
+                className="inline-flex items-center justify-center gap-1.5 w-full sm:w-auto px-3 py-2 rounded-md text-xs font-semibold bg-clay-wash/80 hover:bg-clay-wash text-clay-deep border border-clay-line/80 transition cursor-pointer disabled:opacity-50"
+              >
+                {resettingCooldown ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                Buka {cooldownCount} kontak tertahan
+              </button>
+            )}
+          </div>
+        );
+      case 'timelock':
+        return (
+          <div className="space-y-3">
+            <p className={paragraf}>
+              Kalau WhatsApp membalas error 463/475 (pembatasan sementara), pesan ke kontak baru dibekukan sampai WhatsApp mencabutnya.
+              Kontak yang pernah mengirim pesan atau punya token kontak tepercaya tetap bisa dihubungi. Kelonggaran batch bertanda
+              juga dicabut 24 jam.
+            </p>
+            <dl className={daftar}>
+              <BarisInfo label="Status" nilai={timelockAktif ? 'Kontak baru dibekukan' : 'Normal'} waspada={timelockAktif} />
+              <BarisInfo label="Error 463 / 475 (7 hari)" nilai={`${kb?.sanksi7Hari?.['463'] || 0} / ${kb?.sanksi7Hari?.['475'] || 0}`} waspada={sanksi > 0} />
+            </dl>
+          </div>
+        );
+      case 'pemulihan':
+        return (
+          <p className={paragraf}>
+            Setelah nomor dibuka dari blokir: istirahat 24 jam, lalu mulai dari 10% kuota dan naik 15% per minggu.
+            {pemulihanAktif && ` Saat ini berjalan (${ab?.recovery?.banType || 'aktif'}).`}
+          </p>
+        );
+      case 'reconnect':
+        return (
+          <p className={paragraf}>
+            Setelah koneksi putus lalu tersambung lagi, laju kirim mulai dari 10% dan naik bertahap ke 100% supaya tidak
+            terlihat seperti lonjakan bot. Saat ini {reconnectPersen}% kecepatan.
+          </p>
+        );
+      case 'ritme':
+        return (
+          <p className={paragraf}>
+            Jeda antar pesan blast sedikit diperpanjang di luar jam sibuk (×0,9–1,1 siang, paling lama ×1,3 menjelang malam dan pagi).
+            Indikator &ldquo;sedang mengetik&rdquo; sudah termasuk di dalam jeda, tidak ditambahkan lagi. Saat ini ×{Number(ab?.circadianMultiplier ?? 1).toFixed(2)}.
+          </p>
+        );
+      default:
+        return null;
+    }
+  };
+
+  // ---------- Dialog preset Custom ----------
+  const errCustom = validasiFormCustom(customForm);
+  const jumlahErrorCustom = Object.keys(errCustom).length;
+  const errTampil = (k: KolomAngkaCustom) => (customDicoba || customDisentuh.has(k) ? errCustom[k] : undefined);
+  const ubahCustom = (k: KolomAngkaCustom, v: string) => {
+    setCustomForm((f) => ({ ...f, [k]: v }));
+    setCustomDisentuh((prev) => (prev.has(k) ? prev : new Set(prev).add(k)));
+  };
+  // Preset yang angkanya sama persis dengan isian sekarang (null = sudah diubah).
+  const PRESET_ISI_CEPAT = ['strict', 'balanced', 'broadcast'] as const;
+  const presetCocokCustom = PRESET_ISI_CEPAT.find((id) => {
+    const pr = ab?.presets?.[id];
+    if (!pr) return false;
+    const f = formDariConfig(pr.rateLimiter || {}, pr.kontakBaru || {}, pr.replyRatio || {}, customForm);
+    return (Object.keys(f) as (keyof FormCustom)[]).every((k) => String(f[k]) === String(customForm[k]));
+  }) ?? null;
+  const lajuCustom = (() => {
+    const err = errCustom;
+    if (err.minDelaySec || err.maxDelaySec || err.maxPerMinute || err.maxPerHour || err.maxPerDay) return null;
+    const num = (v: string) => Number(v.replace(',', '.'));
+    const rataJeda = (num(customForm.minDelaySec) + num(customForm.maxDelaySec)) / 2;
+    const kandidat: [number, string][] = [
+      [Math.floor(3600 / rataJeda), 'jeda'],
+      [num(customForm.maxPerMinute) * 60, 'batas per menit'],
+      [num(customForm.maxPerHour), 'batas per jam'],
+    ];
+    const [perJam, pembatas] = kandidat.reduce((a, b) => (b[0] < a[0] ? b : a));
+    const jamHabis = perJam > 0 ? Math.round((num(customForm.maxPerDay) / perJam) * 10) / 10 : 0;
+    return { rataJeda: Math.round(rataJeda * 10) / 10, perJam, pembatas, jamHabis: jamHabis.toLocaleString('id-ID') };
+  })();
+
   const tabClass = (aktif: boolean) =>
     `flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
       aktif ? 'bg-pine text-surface' : 'text-ink-muted hover:text-ink hover:bg-surface'
@@ -922,15 +1471,17 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         <div className="space-y-5 sm:space-y-6">
           {/* Judul + pilihan sesi. Semua isi halaman mengikuti sesi ini, jadi
               pemilihnya ditaruh paling atas, bukan di salah satu kartu. */}
-          <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
-            <div className="min-w-0">
-              <h2 className="text-lg sm:text-xl font-bold text-ink flex items-center gap-2">
-                <Activity className="text-pine shrink-0" size={20} />
-                Live Monitor
-              </h2>
-              <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">
-                Antrean pengiriman dan proteksi anti-ban per sesi. Diperbarui otomatis tiap 3 detik.
-              </p>
+          <div className="bg-surface border border-line rounded-md p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-md bg-pine-wash text-pine border border-pine-line/60 flex items-center justify-center shrink-0">
+                <Activity className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-base font-bold text-ink">Live Monitor</h2>
+                <p className="text-xs text-ink-muted">
+                  Antrean pengiriman dan proteksi anti-ban per sesi. Diperbarui otomatis tiap 3 detik.
+                </p>
+              </div>
             </div>
 
             <div className="flex flex-col sm:flex-row sm:items-end gap-2 w-full xl:w-auto">
@@ -945,7 +1496,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
                       setSelectedSessionId(e.target.value);
                       setQueuePage(1);
                     }}
-                    className="w-full bg-surface border border-line rounded-lg px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-pine font-medium"
+                    className="w-full bg-surface-sunken border border-line rounded-md px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-pine font-medium"
                   >
                     {sessions.map(s => (
                       <option key={s.id} value={s.id}>{s.name} ({s.phone ? `+${s.phone}` : 'belum ditautkan'})</option>
@@ -956,16 +1507,16 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               <div className="grid grid-cols-2 sm:flex gap-2">
                 <button
                   onClick={() => fetchQueue()}
-                  className="flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold whitespace-nowrap rounded-lg border border-line-strong text-ink-soft hover:bg-surface-alt transition"
+                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition"
                 >
-                  <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                   Muat ulang
                 </button>
                 <button
                   onClick={() => setShowBulkModal(true)}
-                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 whitespace-nowrap bg-pine hover:bg-pine-soft text-surface text-xs font-semibold rounded-lg transition"
+                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 whitespace-nowrap bg-pine hover:bg-pine-soft text-white text-xs font-semibold rounded-md transition"
                 >
-                  <Send size={13} />
+                  <Send className="w-3.5 h-3.5" />
                   Uji kirim massal
                 </button>
               </div>
@@ -1070,222 +1621,66 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               )}
             </div>
 
-            {/* Jam kirim + sakelar bypass. Dipisah dari grid karena satu-satunya
-                aturan yang bisa langsung diubah operator dari sini. */}
-            <div
-              className={`rounded-md border p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4 ${
-                bypassJamKirim ? 'bg-honey-wash/40 border-honey-line/70' : 'bg-surface-sunken border-line'
-              }`}
-            >
-              <div className="flex items-start gap-3 min-w-0 flex-1">
-                <span className={`p-2 rounded-md border shrink-0 ${bypassJamKirim ? 'bg-honey-wash text-honey-deep border-honey-line/60' : 'bg-surface text-sea border-line'}`}>
-                  <Moon size={16} />
-                </span>
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="text-xs font-semibold text-ink">
-                      Jam kirim: {jendela ? `${jam2(jendela.mulai)}–${jam2(jendela.selesai)} ${zona}` : 'tanpa batas'}
-                    </span>
-                    {jendela && (
-                      <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
-                        bypassJamKirim ? NADA_CHIP.wait : jamKirimTutup ? NADA_CHIP.info : NADA_CHIP.ok
-                      }`}>
-                        {bypassJamKirim
-                          ? 'Diabaikan'
-                          : jamKirimTutup
-                            ? `Tutup · buka ${formatDuration(ab.jamKirim.msSampaiBuka)} lagi`
-                            : 'Sedang buka'}
-                      </span>
-                    )}
-                    <span className="text-[10px] text-ink-faint">{jendelaKhusus ? 'khusus sesi ini' : 'dari preset'}</span>
-                  </div>
-                  <p className="text-[11px] text-ink-muted leading-relaxed">
-                    {bypassJamKirim
-                      ? 'Pesan massal tetap dikirim di luar jam kirim. Batas kirim, kuota kontak baru, dan pemanasan tetap berlaku. Pesan larut malam lebih sering dilaporkan sebagai spam — matikan lagi setelah selesai.'
-                      : 'Di luar jam ini pesan massal (batch) ditahan dan lanjut otomatis saat jam kirim dibuka. Balasan chatbot & inbox tidak ikut ditahan.'}
-                  </p>
-                  {jendela && !bypassJamKirim && (
-                    <p className="text-[11px] text-ink-muted leading-relaxed">
-                      <strong className="text-ink-soft">Pesan satuan</strong> (tanpa batch, mis. OTP atau notifikasi):{' '}
-                      {pesanSatuanIkut
-                        ? 'ikut ditahan di luar jam kirim.'
-                        : `tetap dikirim di luar jam kirim, maks. ${batasSatuan}/jam${jamKirimTutup ? ` (terpakai ${satuanTerpakai})` : ''}.`}
-                    </p>
-                  )}
-                </div>
+            {/* Satu baris per parameter. Penjelasan lengkap & pengaturan ada di
+                dialog detail supaya halaman tidak penuh teks. Di layar sempit tabel
+                digeser kanan-kiri; kolom Parameter tetap menempel. */}
+            {!ab ? (
+              <p className="text-xs text-ink-faint py-6 text-center">{selectedSessionId ? 'Memuat status anti-ban...' : 'Pilih sesi untuk melihat proteksi anti-ban.'}</p>
+            ) : (
+              <div className="border border-line rounded-md overflow-x-auto">
+                <table className="w-full min-w-[760px] text-xs">
+                  <thead className="bg-surface-sunken text-[10px] uppercase tracking-wide text-ink-muted">
+                    <tr className="border-b border-line">
+                      <th scope="col" className="sticky left-0 z-10 bg-surface-sunken text-left font-semibold px-3 py-2.5 w-[140px] sm:w-[200px]">Parameter</th>
+                      <th scope="col" className="text-left font-semibold px-3 py-2.5">Status</th>
+                      <th scope="col" className="text-left font-semibold px-3 py-2.5">Nilai saat ini</th>
+                      <th scope="col" className="text-left font-semibold px-3 py-2.5">Keterangan singkat</th>
+                      <th scope="col" className="text-right font-semibold px-3 py-2.5 w-[88px]">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {barisParam.map((b) => {
+                      const perhatian = b.status.nada === 'wait' || b.status.nada === 'warn';
+                      // Warna solid (bukan /opacity): sel Parameter menempel saat tabel
+                      // digeser, latar transparan membuat isi kolom lain tembus pandang.
+                      const latar = perhatian ? 'bg-[color-mix(in_srgb,var(--color-honey-wash)_45%,var(--color-surface))]' : 'bg-surface';
+                      return (
+                        <tr
+                          key={b.id}
+                          onClick={() => setParamDetail(b.id)}
+                          className={`${latar} hover:bg-surface-alt/60 cursor-pointer transition-colors`}
+                        >
+                          <th scope="row" className={`sticky left-0 z-10 ${latar} text-left font-semibold text-ink px-3 py-2.5 w-[140px] sm:w-[200px] shadow-[1px_0_0_var(--color-line)] sm:shadow-none`}>
+                            <span className="flex items-center gap-2">
+                              <span className="text-ink-muted shrink-0 hidden sm:inline">{b.ikon}</span>
+                              <span className="leading-snug">{b.nama}</span>
+                            </span>
+                          </th>
+                          <td className="px-3 py-2.5"><ChipNada nada={b.status.nada}>{b.status.label}</ChipNada></td>
+                          <td className={`px-3 py-2.5 font-mono font-semibold whitespace-nowrap ${NADA_TEKS[b.status.nada === 'info' ? 'info' : perhatian ? 'wait' : 'ok']}`}>{b.nilai}</td>
+                          <td className="px-3 py-2.5 text-[11px] text-ink-muted leading-snug min-w-[220px]">{b.ringkas}</td>
+                          <td className="px-3 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); setParamDetail(b.id); }}
+                              aria-label={`${b.bisaAtur ? 'Atur' : 'Lihat'} ${b.nama}`}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                                b.bisaAtur
+                                  ? 'border-pine-line text-pine bg-pine-wash/40 hover:bg-pine-wash'
+                                  : 'border-line text-ink-soft bg-surface hover:bg-surface-alt'
+                              }`}
+                            >
+                              {b.bisaAtur ? <Settings2 size={12} /> : <Eye size={12} />}
+                              {b.bisaAtur ? 'Atur' : 'Lihat'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-              <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pt-3 sm:pt-0 border-t sm:border-t-0 border-line/70">
-                <button
-                  type="button"
-                  onClick={bukaPengaturanJam}
-                  disabled={!selectedSessionId || !ab}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-line-strong text-ink-soft hover:bg-surface-alt transition cursor-pointer disabled:opacity-50"
-                >
-                  <Settings2 size={12} />
-                  Atur
-                </button>
-                {jendela && (
-                  <label className="flex items-center gap-2.5 cursor-pointer">
-                    <span className="text-xs font-semibold text-ink-soft">Abaikan jam kirim</span>
-                    <Toggle
-                      label="Abaikan jam kirim"
-                      checked={bypassJamKirim}
-                      disabled={savingBypass || !selectedSessionId}
-                      onChange={(v) => (v ? setConfirmBypass(true) : simpanBypass(false))}
-                    />
-                  </label>
-                )}
-              </div>
-            </div>
-
-            {/* Status setiap aturan. */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
-              {/* Kuota kontak baru — aturan yang paling sering menahan blast. */}
-              <GuardCard
-                className="sm:col-span-2 xl:col-span-1 xl:row-span-2"
-                title="Kuota Kontak Baru"
-                status={kb ? (kb.blokirStopSampai ? { label: 'Dihentikan', nada: 'warn' } : kontakBaruHabis ? { label: 'Habis', nada: 'wait' } : { label: 'Tersedia', nada: 'ok' }) : undefined}
-                nada={kontakBaruHabis ? 'wait' : 'ok'}
-                value={kb
-                  ? <>{kb.terpakaiHari}/{kb.anggaranHari} <span className="text-ink-muted font-normal">per 24 jam</span> · {kb.terpakaiJam}/{kb.anggaranJam} <span className="text-ink-muted font-normal">per jam</span></>
-                  : 'Memuat...'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  <strong className="text-ink-soft">Kontak baru</strong> = nomor yang belum pernah mengirim pesan ke nomor ini.
-                  WhatsApp paling ketat mengawasi pesan ke kontak baru, jadi jumlahnya dibatasi. Kuota mengecil kalau nomor
-                  masih muda, tingkat balasan rendah, atau banyak yang memblokir. Kontak yang membalas dalam 72 jam tidak dihitung lagi.
-                  {kb?.batasTanpaOptIn && ` Kiriman massal tanpa centang opt-in dibatasi ${kb.batasTanpaOptIn.maxPerHari} kontak/hari.`}
-                </p>
-                {kb && (
-                  <dl className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-x-6 gap-y-1 text-[11px] pt-1.5 border-t border-line/70">
-                    {[
-                      ['Pengali umur nomor', `×${Number(kb.faktor?.umur ?? 1).toFixed(2)}`, false],
-                      ['Pengali reputasi', `×${Number(kb.faktor?.reputasi ?? 1).toFixed(2)}`, Number(kb.faktor?.reputasi ?? 1) < 1],
-                      ['Tingkat balasan 7 hari', kb.faktor?.rasioBalasan == null ? '-' : `${Math.round(kb.faktor.rasioBalasan * 100)}% dari ${kb.faktor.sampel}`, false],
-                      ['Kontak dikenal', String(kb.kontakDikenal ?? 0), false],
-                      ['Pemblokir baru (24 jam)', `+${kb.kenaikanBlokir24Jam ?? 0}`, (kb.kenaikanBlokir24Jam ?? 0) > 0],
-                      ['Error 463 / 475 (7 hari)', `${kb.sanksi7Hari?.['463'] || 0} / ${kb.sanksi7Hari?.['475'] || 0}`, sanksi > 0],
-                    ].map(([label, nilai, waspada]) => (
-                      <div key={label as string} className="flex items-center justify-between gap-2">
-                        <dt className="text-ink-muted truncate">{label}</dt>
-                        <dd className={`font-mono shrink-0 ${waspada ? 'text-honey-deep font-semibold' : 'text-ink-soft'}`}>{nilai}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-                {kb && (kb.faktor?.peringatan || kb.blokirStopSampai) && (
-                  <div className="flex items-start gap-1.5 text-[11px] text-honey-deep leading-relaxed">
-                    <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-                    <span>
-                      {kb.blokirStopSampai
-                        ? `Pesan ke kontak baru dihentikan sampai ${new Date(kb.blokirStopSampai).toLocaleString('id-ID')} karena lonjakan blokir.`
-                        : kb.faktor.peringatan}
-                    </span>
-                  </div>
-                )}
-              </GuardCard>
-
-              <GuardCard
-                title="Batas Kirim"
-                value={ab?.rateLimiter
-                  ? `${ab.rateLimiter.lastHour}/${ab.currentConfig?.rateLimiter?.maxPerHour ?? '-'} per jam · ${ab.rateLimiter.lastDay}/${ab.currentConfig?.rateLimiter?.maxPerDay ?? '-'} per hari`
-                  : 'Memuat...'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  Jeda acak {Math.round((ab?.currentConfig?.rateLimiter?.minDelayMs || 10000) / 1000)}–{Math.round((ab?.currentConfig?.rateLimiter?.maxDelayMs || 30000) / 1000)} detik
-                  antar pesan. Kalau batas per jam atau per hari tercapai, antrean ditahan sampai kuotanya pulih.
-                </p>
-              </GuardCard>
-
-              <GuardCard
-                title="Pemanasan Nomor (warm-up)"
-                status={{ label: nomorBaru ? 'Nomor baru' : 'Nomor lama', nada: nomorBaru ? 'wait' : 'ok' }}
-                value={ab?.warmup
-                  ? warmupLulus
-                    ? 'Selesai'
-                    : `Hari ${ab.warmup.day}/${ab.warmup.totalDays} · ${ab.warmup.todaySent}/${ab.warmup.todayLimit} pesan`
-                  : 'Memuat...'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  {warmupLulus
-                    ? 'Batas harian mengikuti preset. Kalau nomor tidak aktif 72 jam, pemanasan diulang dari pertengahan.'
-                    : `Kuota harian naik bertahap selama ${ab?.warmup?.totalDays || 14} hari. Hari 1–2 hanya boleh ke kontak yang pernah mengirim pesan.`}
-                </p>
-              </GuardCard>
-
-              <GuardCard
-                title="Rasio Balasan"
-                status={rrNonaktif ? { label: 'Nonaktif', nada: 'info' } : cooldownCount > 0 ? { label: `${cooldownCount} tertahan`, nada: 'wait' } : undefined}
-                nada={rrNonaktif ? 'info' : 'ok'}
-                value={rrNonaktif
-                  ? 'Tidak dicek di preset ini'
-                  : ab?.replyRatio
-                    ? `${Math.round(ab.replyRatio.globalRatio * 100)}% (${ab.replyRatio.globalReceived} balasan / ${ab.replyRatio.globalSent} kirim)`
-                    : '0% (0/0)'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  {rrNonaktif
-                    ? 'Preset ini dipakai untuk pengumuman satu arah, jadi kontak yang tidak membalas tidak ditahan. Pengaman kontak baru tetap berjalan.'
-                    : `Mencegah pola kirim satu arah. Kalau kontak tidak membalas setelah ${ab?.currentConfig?.replyRatio?.minMessagesBeforeEnforce || 5} pesan, pengiriman ke kontak itu ditahan sementara (cooldown).`}
-                </p>
-                {cooldownCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleResetCooldown}
-                    disabled={resettingCooldown || !selectedSessionId}
-                    className="self-start mt-0.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-clay-wash/80 hover:bg-clay-wash text-clay-deep border border-clay-line/80 transition inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    {resettingCooldown ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                    Buka {cooldownCount} kontak tertahan
-                  </button>
-                )}
-              </GuardCard>
-
-              <GuardCard
-                title="Pembatasan dari WhatsApp (463)"
-                status={{ label: timelockAktif ? 'Aktif' : 'Normal', nada: timelockAktif ? 'wait' : 'ok' }}
-                nada={timelockAktif ? 'wait' : 'ok'}
-                value={timelockAktif ? 'Kontak baru dibekukan' : 'Tidak ada pembatasan'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  Kalau WhatsApp membalas error 463/475 (pembatasan sementara), pesan ke kontak baru dibekukan dulu.
-                  Kontak yang pernah mengirim pesan tetap bisa dihubungi.
-                </p>
-              </GuardCard>
-
-              <GuardCard
-                title="Pemulihan Pasca-Blokir"
-                status={{ label: pemulihanAktif ? 'Berjalan' : 'Normal', nada: pemulihanAktif ? 'wait' : 'ok' }}
-                nada={pemulihanAktif ? 'wait' : 'ok'}
-                value={pemulihanAktif ? `Pemulihan: ${ab.recovery.banType || 'aktif'}` : 'Tidak ada pemulihan'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  Setelah nomor dibuka dari blokir: istirahat 24 jam, lalu mulai dari 10% kuota dan naik 15% per minggu.
-                </p>
-              </GuardCard>
-
-              <GuardCard
-                title="Pelambatan Setelah Reconnect"
-                nada="info"
-                value={ab?.reconnectMultiplier !== undefined ? `${Math.round(ab.reconnectMultiplier * 100)}% kecepatan` : '100% kecepatan'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  Setelah koneksi putus lalu tersambung lagi, laju kirim mulai dari 10% dan naik bertahap ke 100%
-                  supaya tidak terlihat seperti lonjakan bot.
-                </p>
-              </GuardCard>
-
-              <GuardCard
-                title="Ritme Jam Malam"
-                nada="info"
-                value={ab?.circadianMultiplier ? `×${Number(ab.circadianMultiplier).toFixed(2)} durasi mengetik` : '×1.00 durasi mengetik'}
-              >
-                <p className="text-[11px] text-ink-muted leading-relaxed">
-                  Simulasi "sedang mengetik" dibuat lebih lambat di malam hari (paling lambat sekitar pukul 02.00–06.00),
-                  meniru kebiasaan manusia.
-                </p>
-              </GuardCard>
-            </div>
+            )}
           </section>
 
           {/* ================= Antrean Pengiriman ================= */}
@@ -1500,6 +1895,35 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         onCancel={() => setConfirmBypass(false)}
       />
 
+      {/* Detail parameter anti-ban. Disembunyikan sementara saat dialog lain
+          (konfirmasi bypass, jam kirim, Custom) dibuka dari dalamnya, lalu
+          muncul lagi setelah dialog itu ditutup. */}
+      <Modal
+        open={Boolean(detailAktif) && !confirmBypass && !showJamModal && !showConfigModal}
+        onClose={() => setParamDetail(null)}
+        title={detailAktif?.nama ?? ''}
+        icon={detailAktif?.ikon}
+        size="md"
+        description={detailAktif && (
+          <span className="flex flex-wrap items-center gap-2">
+            <ChipNada nada={detailAktif.status.nada}>{detailAktif.status.label}</ChipNada>
+            <span className="font-mono text-ink-soft">{detailAktif.nilai}</span>
+            <span className="text-ink-faint">· {selectedSession?.name || selectedSessionId}</span>
+          </span>
+        )}
+        footer={
+          <button
+            type="button"
+            onClick={() => setParamDetail(null)}
+            className="px-3.5 py-2 text-xs font-semibold text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition"
+          >
+            Tutup
+          </button>
+        }
+      >
+        {detailAktif && isiDetailParam(detailAktif.id)}
+      </Modal>
+
       {/* Modal pengaturan jam kirim */}
       {showJamModal && (
         <div className="fixed inset-0 z-50 bg-ink/70 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4">
@@ -1628,8 +2052,8 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
             <label className="flex items-start gap-2 text-[11px] text-ink-soft cursor-pointer">
               <input type="checkbox" checked={bulkOptIn} onChange={e => setBulkOptIn(e.target.checked)} className="mt-0.5 accent-pine" />
               <span>
-                <strong>Penerima sudah memberi izin (opt-in)</strong> — mereka mendaftar atau meminta dihubungi nomor ini.
-                Tanpa centang ini, preset Broadcast memakai kuota kontak baru yang lebih kecil.
+                <strong>Penerima sudah mengenal nomor ini</strong> — mis. mahasiswa, pegawai, atau pelanggan yang menunggu pesan ini.
+                Penerima yang belum dikenal sistem lalu memakai aturan &ldquo;batch bertanda&rdquo; sesi (dilonggarkan 3× atau ikut batas umum).
               </span>
             </label>
 
@@ -1652,158 +2076,181 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         </div>
       )}
 
-      {/* Modal pengaturan kustom anti-ban (admin) */}
-      {showConfigModal && (
-        <div className="fixed inset-0 z-50 bg-ink/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4">
-          <div className="bg-surface border border-line rounded-t-lg sm:rounded-md w-full max-w-xl p-4 sm:p-6 space-y-5 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between gap-3 pb-3 border-b border-line">
-              <div className="flex items-center gap-2 min-w-0">
-                <Settings2 size={18} className="text-honey shrink-0" />
-                <h3 className="font-bold text-ink text-sm truncate">
-                  Preset Custom — {selectedSession?.name}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowConfigModal(false)}
-                aria-label="Tutup"
-                className="p-1 text-ink-muted hover:text-ink transition text-sm"
-              >
-                ✕
-              </button>
+      {/* Dialog preset Custom (admin). Memakai Modal bersama: header & tombol
+          Simpan tetap terlihat, isi digulir di dalam dialog (nyaman di HP). */}
+      <Modal
+        open={showConfigModal}
+        onClose={() => setShowConfigModal(false)}
+        busy={savingAntiBan}
+        size="xl"
+        title="Preset Custom"
+        icon={<Settings2 size={18} className="text-honey mt-0.5" />}
+        description={<>Sesi <strong className="text-ink-soft">{selectedSession?.name || selectedSessionId}</strong> · berlaku untuk pesan massal (blast) setelah disimpan.</>}
+        footer={
+          <>
+            {customDicoba && jumlahErrorCustom > 0 && (
+              <span className="mr-auto text-[11px] text-clay font-medium">{jumlahErrorCustom} isian perlu diperbaiki</span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowConfigModal(false)}
+              disabled={savingAntiBan}
+              className="px-3.5 py-2 text-xs font-semibold text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition disabled:opacity-50"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              form="form-custom"
+              disabled={savingAntiBan}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-pine hover:bg-pine-soft rounded-md transition flex items-center gap-1.5 disabled:opacity-60"
+            >
+              {savingAntiBan && <Loader2 size={13} className="animate-spin" />}
+              Simpan
+            </button>
+          </>
+        }
+      >
+        <form id="form-custom" onSubmit={handleSaveCustomConfig} noValidate className="space-y-4 text-xs">
+          {/* Isi cepat dari preset bawaan, lalu sesuaikan. */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Mulai dari preset">
+              <span className="text-[11px] text-ink-muted">Mulai dari preset:</span>
+              {PRESET_ISI_CEPAT.map((id) => {
+                const pr = ab?.presets?.[id];
+                if (!pr) return null;
+                const terpilih = presetCocokCustom === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={terpilih}
+                    onClick={() => {
+                      setCustomForm((f) => formDariConfig(pr.rateLimiter || {}, pr.kontakBaru || {}, pr.replyRatio || {}, f));
+                      setCustomDisentuh(new Set());
+                      setCustomDari(id);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition ${
+                      terpilih
+                        ? 'bg-pine-wash border-pine-line text-pine'
+                        : 'bg-surface-sunken border-line text-ink-soft hover:bg-surface-alt hover:border-line-strong'
+                    }`}
+                  >
+                    {terpilih && <CheckCheck size={12} aria-hidden="true" />}
+                    {id.charAt(0).toUpperCase() + id.slice(1)}
+                  </button>
+                );
+              })}
             </div>
-
-            <form onSubmit={handleSaveCustomConfig} className="space-y-4 text-xs">
-              <fieldset className="bg-surface-sunken border border-line/80 rounded-md p-3.5 sm:p-4 space-y-3">
-                <legend className="font-semibold text-ink px-1">Jeda & batas kirim</legend>
-                <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3">
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Jeda minimum (detik)</span>
-                    <input type="number" step="0.1" min="0.5" max="60" value={customForm.minDelaySec}
-                      onChange={(e) => setCustomForm({ ...customForm, minDelaySec: parseFloat(e.target.value) || 1 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Jeda acak terpendek antar pesan</span>
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Jeda maksimum (detik)</span>
-                    <input type="number" step="0.1" min="1" max="120" value={customForm.maxDelaySec}
-                      onChange={(e) => setCustomForm({ ...customForm, maxDelaySec: parseFloat(e.target.value) || 2 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Jeda acak terpanjang antar pesan</span>
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Maks. pesan per menit</span>
-                    <input type="number" min="1" max="60" value={customForm.maxPerMinute}
-                      onChange={(e) => setCustomForm({ ...customForm, maxPerMinute: parseInt(e.target.value, 10) || 5 })}
-                      className={inputClass} />
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Maks. pesan per jam</span>
-                    <input type="number" min="10" max="1000" value={customForm.maxPerHour}
-                      onChange={(e) => setCustomForm({ ...customForm, maxPerHour: parseInt(e.target.value, 10) || 100 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Dihitung dalam 60 menit terakhir</span>
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Maks. pesan per hari</span>
-                    <input type="number" min="10" max="5000" value={customForm.maxPerDay}
-                      onChange={(e) => setCustomForm({ ...customForm, maxPerDay: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Dihitung dalam 24 jam terakhir</span>
-                  </label>
-                </div>
-              </fieldset>
-
-              <fieldset className="bg-surface-sunken border border-line/80 rounded-md p-3.5 sm:p-4 space-y-3">
-                <legend className="font-semibold text-ink px-1">Kontak baru & jam kirim</legend>
-                <p className="text-[10px] text-ink-faint leading-relaxed">
-                  Kontak baru = nomor yang belum pernah mengirim pesan ke nomor ini. Angka di bawah adalah batas maksimum;
-                  sistem bisa memperkecilnya untuk nomor muda atau reputasi rendah.
-                </p>
-                <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3">
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Kontak baru per 24 jam</span>
-                    <input type="number" min="0" max="1000" value={customForm.kontakBaruPerHari}
-                      onChange={(e) => setCustomForm({ ...customForm, kontakBaruPerHari: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Kontak baru per jam</span>
-                    <input type="number" min="0" max="200" value={customForm.kontakBaruPerJam}
-                      onChange={(e) => setCustomForm({ ...customForm, kontakBaruPerJam: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Jam kirim mulai</span>
-                    <input type="number" min="0" max="23" value={customForm.jamMulai}
-                      onChange={(e) => setCustomForm({ ...customForm, jamMulai: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Jam lokal ({zona}), 0–23</span>
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Jam kirim selesai</span>
-                    <input type="number" min="0" max="24" value={customForm.jamSelesai}
-                      onChange={(e) => setCustomForm({ ...customForm, jamSelesai: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">Jam ini sudah tutup. Sama dengan jam mulai = tanpa batas</span>
-                  </label>
-                </div>
-              </fieldset>
-
-              <fieldset className="bg-surface-sunken border border-line/80 rounded-md p-3.5 sm:p-4 space-y-3">
-                <legend className="font-semibold text-ink px-1">Rasio balasan</legend>
-                <label className="flex items-center justify-between gap-3 cursor-pointer">
-                  <span className="text-ink-muted">Tahan kontak yang tidak pernah membalas</span>
-                  <Toggle
-                    label="Cek rasio balasan"
-                    checked={customForm.replyRatioEnabled}
-                    onChange={(v) => setCustomForm({ ...customForm, replyRatioEnabled: v })}
-                  />
-                </label>
-                <div className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-3">
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Mulai dicek setelah (pesan)</span>
-                    <input type="number" disabled={!customForm.replyRatioEnabled} min="1" max="50" value={customForm.minMessagesBeforeEnforce}
-                      onChange={(e) => setCustomForm({ ...customForm, minMessagesBeforeEnforce: parseInt(e.target.value, 10) || 5 })}
-                      className={inputClass} />
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Rasio minimum (%)</span>
-                    <input type="number" disabled={!customForm.replyRatioEnabled} min="0" max="100" value={customForm.minRatioPercent}
-                      onChange={(e) => setCustomForm({ ...customForm, minRatioPercent: parseInt(e.target.value, 10) || 0 })}
-                      className={inputClass} />
-                    <span className="text-[10px] text-ink-faint">10% = 1 balasan per 10 kirim</span>
-                  </label>
-                  <label className="block">
-                    <span className="block text-ink-muted mb-1">Lama ditahan (jam)</span>
-                    <input type="number" disabled={!customForm.replyRatioEnabled} min="1" max="72" value={customForm.cooldownHours}
-                      onChange={(e) => setCustomForm({ ...customForm, cooldownHours: parseInt(e.target.value, 10) || 24 })}
-                      className={inputClass} />
-                  </label>
-                </div>
-              </fieldset>
-
-              <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowConfigModal(false)}
-                  className="px-4 py-2.5 rounded-lg bg-surface-alt hover:bg-surface-sunken text-ink-soft font-medium transition"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAntiBan}
-                  className="px-4 py-2.5 rounded-lg bg-pine hover:bg-pine-soft text-surface font-semibold transition flex items-center justify-center gap-1.5"
-                >
-                  {savingAntiBan ? <Loader2 size={13} className="animate-spin" /> : null}
-                  Simpan pengaturan
-                </button>
-              </div>
-            </form>
+            <p className="text-[10.5px] text-ink-faint">
+              {presetCocokCustom
+                ? `Angka sama dengan preset ${presetCocokCustom.charAt(0).toUpperCase() + presetCocokCustom.slice(1)}. Ubah kolom mana pun untuk menyesuaikan.`
+                : customDari
+                  ? `Diubah dari preset ${customDari.charAt(0).toUpperCase() + customDari.slice(1)}.`
+                  : 'Angka saat ini tidak sama dengan preset mana pun.'}
+            </p>
           </div>
-        </div>
-      )}
+
+          <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
+            <legend className="px-1 text-xs font-bold text-ink">Jeda antar pesan</legend>
+            <p className="text-[11px] text-ink-muted leading-relaxed -mt-1">
+              Jeda acak sebelum tiap pesan blast, sudah termasuk indikator &ldquo;sedang mengetik&rdquo;.
+            </p>
+            <div className="grid grid-cols-2 gap-3">
+              <KolomAngka id="c-min-delay" label="Jeda minimum" satuan="detik" desimal value={customForm.minDelaySec}
+                onChange={(v) => ubahCustom('minDelaySec', v)} error={errTampil('minDelaySec')} hint="0,5–60" />
+              <KolomAngka id="c-max-delay" label="Jeda maksimum" satuan="detik" desimal value={customForm.maxDelaySec}
+                onChange={(v) => ubahCustom('maxDelaySec', v)} error={errTampil('maxDelaySec')} hint="1–120" />
+            </div>
+            {lajuCustom && (
+              <p className="flex items-start gap-1.5 rounded-md bg-sea-wash/40 border border-sea-line/50 px-2.5 py-2 text-[11px] text-ink-soft leading-relaxed">
+                <Info size={13} className="mt-0.5 shrink-0 text-sea" />
+                <span>
+                  Rata-rata jeda ±{lajuCustom.rataJeda} dtk. Laju efektif ±<strong>{lajuCustom.perJam.toLocaleString('id-ID')} pesan/jam</strong>{' '}
+                  (dibatasi {lajuCustom.pembatas}); kuota harian habis ±{lajuCustom.jamHabis} jam.
+                </span>
+              </p>
+            )}
+          </fieldset>
+
+          <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
+            <legend className="px-1 text-xs font-bold text-ink">Batas kirim</legend>
+            <div className="grid grid-cols-1 min-[440px]:grid-cols-3 gap-3">
+              <KolomAngka id="c-per-menit" label="Per menit" satuan="pesan" value={customForm.maxPerMinute}
+                onChange={(v) => ubahCustom('maxPerMinute', v)} error={errTampil('maxPerMinute')} />
+              <KolomAngka id="c-per-jam" label="Per jam" satuan="pesan" value={customForm.maxPerHour}
+                onChange={(v) => ubahCustom('maxPerHour', v)} error={errTampil('maxPerHour')} hint="60 menit terakhir" />
+              <KolomAngka id="c-per-hari" label="Per hari" satuan="pesan" value={customForm.maxPerDay}
+                onChange={(v) => ubahCustom('maxPerDay', v)} error={errTampil('maxPerDay')} hint="24 jam terakhir" />
+            </div>
+            <div className="grid grid-cols-1 min-[440px]:grid-cols-3 gap-3">
+              <KolomAngka id="c-identik" label="Pesan identik ke 1 penerima" satuan="/jam" value={customForm.maxIdenticalMessages}
+                onChange={(v) => ubahCustom('maxIdenticalMessages', v)} error={errTampil('maxIdenticalMessages')} hint="Isi sama ke nomor yang sama" />
+            </div>
+          </fieldset>
+
+          <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
+            <legend className="px-1 text-xs font-bold text-ink">Kontak baru</legend>
+            <p className="text-[11px] text-ink-muted leading-relaxed -mt-1">
+              Penerima yang belum pernah chat dan tidak punya token WhatsApp. Ini batas maksimum; sistem memperkecilnya untuk nomor
+              muda atau reputasi rendah. Batch bertanda mengikuti setelan &ldquo;batch bertanda&rdquo; sesi.
+            </p>
+            <div className="grid grid-cols-2 gap-3">
+              <KolomAngka id="c-kb-hari" label="Per 24 jam" satuan="kontak" value={customForm.kontakBaruPerHari}
+                onChange={(v) => ubahCustom('kontakBaruPerHari', v)} error={errTampil('kontakBaruPerHari')} hint="0 = tidak boleh" />
+              <KolomAngka id="c-kb-jam" label="Per jam" satuan="kontak" value={customForm.kontakBaruPerJam}
+                onChange={(v) => ubahCustom('kontakBaruPerJam', v)} error={errTampil('kontakBaruPerJam')} />
+            </div>
+          </fieldset>
+
+          <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
+            <legend className="px-1 text-xs font-bold text-ink">Jam kirim</legend>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-[11px] text-ink-muted leading-snug">
+                Tahan blast di luar jam tertentu ({zona}). Pesan satuan diatur di dialog Jam kirim.
+              </span>
+              <Toggle label="Batasi jam kirim" checked={customForm.jamAktif} onChange={(v) => setCustomForm((f) => ({ ...f, jamAktif: v }))} />
+            </label>
+            <div className={`grid grid-cols-2 gap-3 ${customForm.jamAktif ? '' : 'opacity-50'}`}>
+              {([['jamMulai', 'Mulai', 0, 23], ['jamSelesai', 'Selesai', 1, 24]] as const).map(([k, label, dari, sampai]) => (
+                <div key={k} className="min-w-0">
+                  <label htmlFor={`c-${k}`} className="block text-[11px] font-semibold text-ink-soft mb-1">{label}</label>
+                  <select
+                    id={`c-${k}`}
+                    value={customForm[k]}
+                    disabled={!customForm.jamAktif}
+                    aria-invalid={Boolean(errTampil(k))}
+                    onChange={(e) => ubahCustom(k, e.target.value)}
+                    className={`w-full rounded-md border bg-surface px-2.5 py-2 text-sm font-mono text-ink focus:outline-none focus:border-pine disabled:cursor-not-allowed ${errTampil(k) ? 'border-clay' : 'border-line'}`}
+                  >
+                    {Array.from({ length: sampai - dari + 1 }, (_, i) => dari + i).map((h) => (
+                      <option key={h} value={String(h)}>{jam2(h)}</option>
+                    ))}
+                  </select>
+                  {errTampil(k) && <p className="mt-1 text-[10.5px] text-clay font-medium">{errTampil(k)}</p>}
+                </div>
+              ))}
+            </div>
+            {!customForm.jamAktif && <p className="text-[11px] text-honey-deep">Tanpa batas jam: blast bisa terkirim tengah malam.</p>}
+          </fieldset>
+
+          <fieldset className="rounded-md border border-line p-3 sm:p-4 space-y-3">
+            <legend className="px-1 text-xs font-bold text-ink">Rasio balasan</legend>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span className="text-[11px] text-ink-muted leading-snug">Tahan sementara kontak yang terus dikirimi tapi tidak pernah membalas.</span>
+              <Toggle label="Cek rasio balasan" checked={customForm.replyRatioEnabled} onChange={(v) => setCustomForm((f) => ({ ...f, replyRatioEnabled: v }))} />
+            </label>
+            <div className="grid grid-cols-1 min-[440px]:grid-cols-3 gap-3">
+              <KolomAngka id="c-rr-mulai" label="Mulai dicek setelah" satuan="pesan" value={customForm.minMessagesBeforeEnforce}
+                disabled={!customForm.replyRatioEnabled} onChange={(v) => ubahCustom('minMessagesBeforeEnforce', v)} error={errTampil('minMessagesBeforeEnforce')} />
+              <KolomAngka id="c-rr-min" label="Rasio minimum" satuan="%" value={customForm.minRatioPercent}
+                disabled={!customForm.replyRatioEnabled} onChange={(v) => ubahCustom('minRatioPercent', v)} error={errTampil('minRatioPercent')} hint="10% = 1 balasan per 10 kirim" />
+              <KolomAngka id="c-rr-tahan" label="Lama ditahan" satuan="jam" value={customForm.cooldownHours}
+                disabled={!customForm.replyRatioEnabled} onChange={(v) => ubahCustom('cooldownHours', v)} error={errTampil('cooldownHours')} />
+            </div>
+          </fieldset>
+        </form>
+      </Modal>
 
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>

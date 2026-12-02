@@ -5,6 +5,135 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — tabel Proteksi Anti-Ban di Live Monitor
+
+### Changed
+
+- Bagian **Proteksi Anti-Ban** di Live Monitor kini satu tabel (Parameter · Status · Nilai saat
+  ini · Keterangan singkat · Aksi) untuk 9 parameter: jam kirim, kuota kontak baru, batas kirim,
+  pemanasan, rasio balasan, pembatasan 463, pemulihan, reconnect, ritme jam. Penjelasan lengkap
+  dan pengaturannya pindah ke dialog **Atur/Lihat**: bypass & jendela jam kirim, mode batch
+  bertanda (A/B), buka kontak tertahan, dan angka Custom (admin). Pilihan preset tetap di atas.
+- Di layar sempit tabel digeser kanan-kiri dengan kolom Parameter menempel; baris yang perlu
+  perhatian disorot dengan latar solid supaya tidak tembus pandang saat digeser.
+- Dialog yang membuka dialog lain (konfirmasi bypass, jam kirim, Custom) disembunyikan sementara
+  dan muncul lagi setelah dialog itu ditutup.
+- Dialog **Preset Custom** ditata ulang: memakai `Modal` bersama (header & tombol Simpan tetap
+  terlihat, isi digulir di dalam dialog, nyaman di HP), tombol "Mulai dari preset
+  Strict/Balanced/Broadcast" (tombol tampil terpilih selama angka sama persis dengan preset itu;
+  bila diubah muncul "Diubah dari preset …"), kolom angka dengan satuan (detik, pesan, kontak, %, jam), pilihan jam
+  kirim berupa daftar jam + sakelar tanpa batas (`jamKirim: null`), ringkasan laju efektif (pesan/jam
+  dan berapa jam kuota harian habis), dan kolom "pesan identik ke 1 penerima" yang dulu tidak bisa
+  diubah.
+
+### Fixed
+
+- Dialog Custom: isian **tertimpa tiap 3 detik** oleh polling Live Monitor (form kini diisi saat
+  dialog dibuka saja); kolom tidak bisa dikosongkan saat mengetik (`parseInt(...) || 5`);
+  **Batal tetap menandai preset Custom aktif**; tidak ada validasi (jeda min > maks, per jam < per
+  menit, per hari < per jam, kontak baru per jam > per hari, jam mulai = selesai). Kesalahan tampil
+  per kolom, Simpan ditolak dan fokus pindah ke kolom pertama yang salah.
+- **Sidebar/kartu akun terangkat saat dialog dibuka** (desktop, halaman sedang digulir).
+  `Modal` mengunci scroll lewat `body { overflow: hidden }`; karena `html` memakai
+  `overflow-x: clip`, body berubah menjadi kontainer scroll sendiri dan sidebar `sticky`
+  kehilangan acuan. Kunci scroll kini di `<html>`, dan ruang scrollbar dipertahankan hanya
+  bila scrollbar memakan lebar, sehingga konten tidak bergeser. Berlaku untuk semua dialog
+  yang memakai `Modal` (Sessions, Webhooks, dll.).
+- Jumlah kontak ber-token di panel dulu hanya menghitung token yang sudah dicek sejak backend
+  dinyalakan (mis. "1 token" padahal 76). Kini dihitung dari penyimpanan auth Baileys
+  (`kontakBaru.kontakBerToken`, cache 5 menit).
+
+## [Unreleased] — kontak dikenal (tctoken) dan batch bertanda
+
+### Added
+
+- Kontak ber-**tctoken** (token kontak tepercaya dari WhatsApp, mis. pernah chat di HP sebelum
+  nomor ditautkan) kini dianggap dikenal: tidak memakai kuota kontak baru dan tetap boleh
+  dikirimi saat timelock 463. Di dev, kontak dikenal sesi utama naik dari 47 menjadi 76.
+- Setelan sesi **"Batch bertanda penerima sudah mengenal nomor ini"** (`kontakDitandai`):
+  `longgar` (bawaan, 3× kuota kontak baru) atau `batasUmum` (tanpa kuota kontak baru). Bisa
+  diubah pemilik sesi di Live Monitor atau `PATCH /sessions/:id/antiban/settings`.
+- `POST /sessions/:id/kontak-dikenal`: status dikenal (inbox/tctoken/baru) sejumlah nomor.
+
+### Changed
+
+- `optIn` pada `/messages/send-bulk` kini berarti "penerima sudah mengenal nomor ini" dan
+  berlaku di semua preset (dulu hanya preset Broadcast). Kelonggarannya dicabut 24 jam setelah
+  463/475 dan selama rasio balasan memotong kuota.
+- Preset Broadcast: kuota kontak baru dasar 80/hari, 15/jam; batch bertanda mengikuti
+  `kontakDitandai` (menggantikan 200/hari khusus opt-in).
+
+### Fixed
+
+- Rasio balasan kontak baru tidak lagi menilai kontak yang baru dikirimi kurang dari 24 jam,
+  sehingga kampanye tidak terpotong ke ¼ kuota setelah 20 kiriman pertama.
+
+## [Unreleased] — Baileys 7.0.0
+
+### Changed
+
+- `@whiskeysockets/baileys` naik dari `7.0.0-rc14` ke `7.0.0` (rilis stabil, 1 Des 2026).
+  Isinya kecil: konstanta versi WA Web cadangan diperbarui (versi yang dipakai tetap
+  diambil langsung dari web.whatsapp.com oleh `engine/wa-version.ts`), sub-platform
+  `WIN32` → `WIN_HYBRID` (tidak berlaku: browser kita `Chrome (Linux)`), dan perbaikan
+  unduh media dari host `a.whatsapp.net` (belum dipakai: backend tidak mengunduh media).
+  Paket ditambahkan ke `minimumReleaseAgeExclude` di `pnpm-workspace.yaml` karena umurnya
+  belum memenuhi batas umur rilis pnpm.
+
+## [Unreleased] — anggaran jeda per pesan blast
+
+### Changed
+
+- Jeda acak dan indikator mengetik pada blast kini satu anggaran waktu per pesan:
+  diam → mengetik → kirim, total maksimal 60 detik. Dulu durasi mengetik (sepanjang
+  pesan × faktor jam, sampai ±4 menit) ditambahkan di luar batas 60 detik, sehingga
+  antrean berjalan 1,5-4 menit per pesan untuk pesan panjang. Kini median ±20 detik
+  (balanced), ±29 detik (broadcast), ±39 detik (strict), tidak tergantung panjang pesan.
+- Indikator mengetik blast meniru teks yang ditempel: 1,5-6 detik. Balasan chatbot
+  dan operator tetap mengetik sesuai panjang pesan, maksimal 8 detik.
+- Faktor jam kini mengalikan jeda total secara ringan (×0,9-1,3), bukan durasi
+  mengetik (dulu sampai ×6). Kartu "Ritme Jam" di Live Monitor menyesuaikan.
+
+### Fixed
+
+- "Pajak ketik" ganda di rate limiter dihapus (mengetik dulu terbayar dua kali).
+- Kecepatan mengetik `typingWPM ± typingWPMStdDev` kini benar 45 ± 15 WPM (dulu 45-75).
+- Jeda yang tersimpan di pesan (`jitter_delay_ms`) kini mencakup waktu mengetik, dan
+  perkiraan tunggu antrean memakai jeda preset dan kuota per jam (dulu 3,5 detik/pesan).
+
+## [Unreleased] — tata ulang halaman Sessions
+
+### Changed
+
+- Halaman Sessions memakai tabel padat, bukan kartu per sesi. Ada filter status
+  yang sekaligus berfungsi sebagai ringkasan (Terhubung/Menyambung/Terputus/Berisiko),
+  pencarian nama/nomor/ID/pemilik (nomor `08…` dicocokkan ke `628…`), urutan
+  "perlu perhatian dulu" (pilihan urutan disimpan), dan halaman per 25 sesi. Di
+  layar sempit tabel digeser kanan-kiri dan kolom Sesi (nama + nomor) tetap menempel.
+- Detail sesi pindah ke dialog: ganti nama, profil nomor (pilihan eksplisit, bukan
+  tombol toggle), statistik, kesehatan, ID dan pemilik, serta aksi Sambung Ulang,
+  Tautkan Ulang (QR), dan Hapus. Baris yang terputus punya tombol "Scan QR" langsung.
+- Daftar disegarkan otomatis tiap 20 detik selama tab terlihat.
+- Lebar konten Sessions kini penuh seperti halaman lain (batas `max-w-7xl` dihapus).
+- Header Sessions, Live Monitor, dan Command Center memakai kartu header yang sama
+  dengan Webhook/Chatbot/API Logs: ikon dalam kotak 40px, judul `text-base`,
+  keterangan, dan tombol aksi bergaya seragam.
+- Dialog tambah nomor & QR: QR diperbarui mengikuti rotasi Baileys (dulu gambar
+  pertama tidak pernah diganti, jadi memindai setelah ±20 detik gagal), batas
+  tunggu 2,5 menit dengan tombol "Buat QR Baru" saat habis, nomor opsional
+  dinormalisasi ke `62…`. Konfirmasi memakai `ConfirmDialog`. Sesi yang sudah
+  terputus langsung ke QR tanpa konfirmasi.
+
+### Fixed
+
+- QR cadangan (saat `POST /sessions` belum membawa QR) dibaca sebagai objek
+  `{ qr }` lalu dipakai mentah sebagai `src` gambar.
+- Delivery rate 0% tampil sebagai 100% (`||` diganti pemeriksaan tipe).
+- `Modal` bersama: fokus tidak lagi ditarik ke kotak modal setiap halaman di
+  belakangnya re-render (polling membuat input yang sedang diketik kehilangan
+  fokus). Elemen `data-autofocus` mendapat fokus pertama.
+
+---
 ## [Unreleased] — audit ulang panel & alur masuk Blast Dashboard
 
 ### Security

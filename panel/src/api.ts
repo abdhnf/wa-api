@@ -459,7 +459,7 @@ export async function apiGetAntiBanSettings(sessionId: string) {
 /** Ubah sebagian setelan anti-ban. `config` & preset custom khusus admin. */
 export async function apiPatchAntiBanSettings(
   sessionId: string,
-  body: { preset?: string; config?: Record<string, unknown>; jamKirim?: SetelanJamKirimInput },
+  body: { preset?: string; config?: Record<string, unknown>; jamKirim?: SetelanJamKirimInput; kontakDitandai?: 'longgar' | 'batasUmum' },
 ) {
   return request(`/sessions/${sessionId}/antiban/settings`, {
     method: 'PATCH',

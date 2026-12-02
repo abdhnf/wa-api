@@ -518,7 +518,9 @@ Dasar dan angka-angkanya dijelaskan di [`docs/rancangan-penguatan-antiban.md`](d
 Guard yang menahan antrean blast (pesan dikembalikan ke antrean, bukan digagalkan):
 1. **Warm-up 14 hari:** kuota harian naik bertahap; hari 1-2 hanya untuk kontak yang pernah mengirim pesan.
 2. **Kuota & jeda:** jeda acak 10-60 detik (per preset), kuota per menit/jam/hari.
-3. **Anggaran kontak baru:** batas penerima yang belum pernah mengirim pesan ke nomor ini, dipotong bila rasio balasan rendah atau ada lonjakan blokir.
+3. **Anggaran kontak baru:** batas penerima yang belum dikenal, dipotong bila rasio balasan rendah atau ada lonjakan blokir.
+   Dikenal = pernah mengirim pesan ke nomor ini, **atau** punya token kontak tepercaya (tctoken) dari WhatsApp
+   (mis. pernah chat di HP sebelum nomor ditautkan). Cek per nomor: `POST /sessions/:id/kontak-dikenal`.
 4. **Jam kirim:** blast hanya di jendela preset (default 07.00-21.00 WIB).
 5. **Timelock 463/475:** kontak baru dibekukan; kontak lama tetap bisa dihubungi.
 6. **Reply ratio, ban recovery, skor risiko critical, opt-out (STOP), dan cache cek nomor.**
@@ -527,9 +529,19 @@ Guard yang menahan antrean blast (pesan dikembalikan ke antrean, bukan digagalka
 |---|---|---|---|---|
 | Strict | 20-60 dtk | 200 | 20 | 08-20 |
 | Balanced | 10-30 dtk | 600 | 80 | 07-21 |
-| Broadcast | 15-45 dtk | 800 | 200 (opt-in) / 80 | 07-21 |
+| Broadcast | 15-45 dtk | 800 | 80 | 07-21 |
 
-Blast (`/messages/send-bulk`) selalu masuk antrean normal; kirim `optIn: true` untuk daftar yang sudah memberi izin.
+Blast (`/messages/send-bulk`) selalu masuk antrean normal. Kirim `optIn: true` bila **penerima sudah mengenal nomor ini**.
+Penerima di batch itu yang belum dikenal sistem diperlakukan sesuai setelan sesi `kontakDitandai`
+(`PATCH /sessions/:id/antiban/settings`):
+
+| Mode | Perlakuan batch `optIn` |
+|---|---|
+| `longgar` (bawaan) | Boleh 3× kuota kontak baru. Bila tanda keliru, kerusakan tetap terbatas. |
+| `batasUmum` | Tanpa kuota kontak baru, hanya batas kirim umum sesi. Risiko ditanggung yang menandai. |
+
+Kelonggaran kedua mode dicabut 24 jam setelah 463/475 dan selama rasio balasan memotong kuota. Lonjakan blokir dan
+awal warm-up tetap menghentikan semua kontak baru.
 
 ---
 

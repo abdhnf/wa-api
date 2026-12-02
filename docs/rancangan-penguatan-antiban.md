@@ -421,3 +421,70 @@ sekaligus. Semua nilai bisa diubah per preset atau lewat preset Custom (admin).
 **Uji:** 19 uji anti-ban baru (unit + integrasi `SessionManager` dengan engine tiruan) dan
 11 uji kontrol antrean, semuanya lolos. Typecheck backend dan panel bersih. Temuan lint panel
 turun dari 90 menjadi 89.
+
+### 9.1 Anggaran jeda per pesan (2 Des 2026)
+
+Jeda acak dan indikator mengetik dulu dihitung terpisah lalu **dijumlahkan**: blast
+memakai jeda preset (dibatasi 60 detik), lalu mengetik sepanjang pesan × faktor jam (sampai
+×6, batas 90 detik plus jeda berhenti) di luar batas itu. Hasilnya ±42 detik per pesan
+100 karakter di siang hari, dan 1,5-4 menit untuk pesan panjang atau pagi hari. Rate
+limiter juga menambah "pajak ketik" ≤3 detik, jadi mengetik terbayar dua kali.
+
+Sekarang satu pesan blast memakai satu anggaran T:
+
+- T = jeda preset (+ kontak baru) ÷ faktor reconnect × faktor jam + distraksi, maksimal 60 detik.
+- T dibagi menjadi diam → indikator mengetik → kirim (`bagiAnggaranJeda`, `07-presence.ts`).
+  Indikator tetap dikirim sebelum setiap pesan (sinyal *typing indicator* whitepaper).
+- Mode `tempel` untuk blast: mengetik 1,5-4 detik + 5 ms/karakter, maksimal 6 detik.
+  Mode `ketik` untuk balasan chatbot/operator, tetap dibatasi 8 detik.
+- Faktor jam tidak lagi memperpanjang durasi mengetik. Faktor itu kini mengalikan T secara
+  ringan: ×0,9-1,1 siang, sampai ×1,3 menjelang malam dan pagi.
+- Pajak ketik di `RateLimiter.getDelay` dihapus. Rumus kecepatan mengetik diperbaiki:
+  `typingWPM ± typingWPMStdDev` benar-benar 45 ± 15, bukan 45-75.
+- `jitter_delay_ms` menyimpan T penuh. Perkiraan tunggu `queue.estimatedWaitSeconds`
+  memakai rata-rata jeda preset dan kuota per jam, bukan lagi 3,5 detik per pesan.
+
+Hasil simulasi (median per pesan, siang hari, panjang pesan tidak berpengaruh): strict
+±39 detik, balanced ±20 detik, broadcast ±29 detik. Laju nyata tetap dibatasi kuota per
+menit/jam preset dan anggaran kontak baru.
+
+### 9.2 Kontak dikenal (tctoken) dan batch bertanda (2 Des 2026)
+
+"Kontak baru" dulu = belum pernah mengirim pesan ke sesi **sejak ditautkan ke gateway**.
+Kontak yang pernah chat di HP sebelum itu ikut dihitung baru, sehingga blast tertahan kuota
+kontak baru tanpa alasan.
+
+**Sumber "dikenal" kedua: tctoken.** Baileys menyimpan *trusted contact token* yang diberikan
+server WhatsApp per kontak (`tctoken-<lid>.json` di folder auth) dan menyertakannya saat kirim
+supaya tidak kena 463. Data dev `sess-mtts0woz`: 76 token aktif; 45 dari 47 kontak inbox punya
+token; dari 4 nomor yang hanya kita kirimi tanpa balasan, 1 punya token (bisa dari chat di HP);
+29 token dari kontak tanpa riwayat gateway. Jadi mengirim ke orang asing **tidak** memberi token.
+`BaileysEngine.cekTokenKontak()` membaca token (PN → LID lewat `lidMapping`), menerapkan masa
+berlaku Baileys (4 ember × 7 hari), dan hanya mengembalikan "berlaku sampai", bukan isi token.
+
+**Urutan klasifikasi** (`antiban/12-kontak-baru.ts`):
+
+| Urutan | Kategori | Perlakuan |
+|---|---|---|
+| 1 | `inbox`: pernah mengirim pesan ke sesi ini | Tidak memakai kuota kontak baru |
+| 2 | `tctoken`: punya token aktif | Tidak memakai kuota; tetap boleh dikirimi saat timelock 463 |
+| 3 | `ditandai`: batch `optIn` ("penerima sudah mengenal nomor ini") | Setelan sesi `kontakDitandai`: `longgar` = ×3 kuota (bawaan), `batasUmum` = tanpa kuota kontak baru |
+| 4 | `baru` | Kuota dasar preset |
+
+- Semua kontak baru (bertanda atau tidak) masuk **satu wadah** pemakaian 24 jam; hanya batas
+  yang berlaku per pesan yang berbeda. Kontak tanpa tanda tidak bisa memakai kelonggaran.
+- **Kelonggaran dicabut** (bertanda = kontak baru biasa) 24 jam setelah 463/475, dan selama
+  rasio balasan memotong kuota. Lonjakan blokir dan awal warm-up menghentikan semua kontak baru.
+- Hasil "tidak punya token" di-cache 15 menit; kegagalan engine = diperlakukan belum dikenal.
+- Preset broadcast tidak lagi memakai `kontakBaruTanpaOptIn` (200/30 opt-in, 80/15 tanpa):
+  dasarnya 80/15 dan batch bertanda diatur `kontakDitandai` (×3 = 240/45, atau batas umum).
+- Endpoint `POST /sessions/:id/kontak-dikenal` untuk pratinjau kampanye di klien.
+
+**Perbaikan ikutan:** rasio balasan kontak baru dulu menilai kontak yang **baru saja** dikirimi;
+20 kiriman dalam satu jam langsung terbaca 0% dan kuota terpotong ke ¼ di tengah kampanye.
+Kini hanya kontak yang dikirimi 1-7 hari lalu yang dinilai.
+
+**Uji:** unit guard 19 kasus, integrasi `SessionManager` 12 kasus (engine tiruan), uji lama
+antrean 17, anti-ban 25, jeda 4. Endpoint diuji pada sesi dev asli: 47/47 kontak inbox =
+`inbox`, 29/29 kontak ber-token tanpa riwayat = `tctoken`, 20 nomor acak = baru.
+

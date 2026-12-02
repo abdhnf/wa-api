@@ -683,7 +683,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  label: 'Anti-Ban Engine',
  category: 'api',
  icon: <Sliders size={15} />,
- intro: 'Anti-ban engine menahan antrean blast lewat: warm-up 14 hari, kuota menit/jam/hari, kuota kontak baru (penerima yang belum pernah mengirim pesan, dipotong bila rasio balasan rendah atau ada lonjakan blokir), jam kirim (hanya untuk pesan ber-batchId; pesan satuan tetap jalan maks. 20/jam secara bawaan; bisa diabaikan per sesi), timelock 463/475, reply ratio, ban recovery, dan skor risiko critical. Balasan chatbot & inbox (antrean prioritas) hanya kena jeda mengetik. Lihat docs/rancangan-penguatan-antiban.md.',
+ intro: 'Anti-ban engine menahan antrean blast lewat: warm-up 14 hari, kuota menit/jam/hari, kuota kontak baru (penerima yang belum dikenal: belum pernah mengirim pesan dan tidak punya token kontak tepercaya WhatsApp; batch optIn dilonggarkan ×3 atau ikut batas umum sesuai setelan sesi; dipotong bila rasio balasan rendah atau ada lonjakan blokir), jam kirim (hanya untuk pesan ber-batchId; pesan satuan tetap jalan maks. 20/jam secara bawaan; bisa diabaikan per sesi), timelock 463/475, reply ratio, ban recovery, dan skor risiko critical. Balasan chatbot & inbox (antrean prioritas) hanya kena jeda mengetik. Lihat docs/rancangan-penguatan-antiban.md.',
  endpoints: [
  {
  method: 'GET',
@@ -731,7 +731,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'PATCH',
   path: '/sessions/:id/antiban/settings',
-  desc: 'Ubah sebagian setelan anti-ban; minimal satu dari preset, config, jamKirim. preset strict/balanced/broadcast boleh untuk pemilik sesi; preset custom dan config (angka mentah, bentuk sama dengan PUT /antiban) khusus admin (403). jamKirim boleh untuk pemilik sesi: bypass, jendela {mulai 0-23, selesai 0-24} atau null = ikuti preset, pesanSatuanIkut (bawaan false), batasPesanSatuanPerJam (0-1000, bawaan 20). Jeda jam kirim yang sedang berlaku dinilai ulang setelah perubahan. Respons = bentuk GET settings + success.',
+  desc: 'Ubah sebagian setelan anti-ban; minimal satu dari preset, config, jamKirim, kontakDitandai. kontakDitandai (boleh untuk pemilik sesi) mengatur batch optIn: "longgar" (bawaan) = penerima yang belum dikenal boleh 3× kuota kontak baru; "batasUmum" = tanpa kuota kontak baru, hanya batas kirim umum. Kelonggaran dicabut 24 jam setelah 463/475 dan selama rasio balasan memotong kuota. preset strict/balanced/broadcast boleh untuk pemilik sesi; preset custom dan config (angka mentah, bentuk sama dengan PUT /antiban) khusus admin (403). jamKirim boleh untuk pemilik sesi: bypass, jendela {mulai 0-23, selesai 0-24} atau null = ikuti preset, pesanSatuanIkut (bawaan false), batasPesanSatuanPerJam (0-1000, bawaan 20). Jeda jam kirim yang sedang berlaku dinilai ulang setelah perubahan. Respons = bentuk GET settings + success.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X PATCH ${API_BASE}/sessions/sess-mttrskn5/antiban/settings \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -740,6 +740,15 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  | jq .jamKirim`,
   body: '{\n"jamKirim": {\n "jendela": {"mulai": 8, "selesai": 20},\n "pesanSatuanIkut": false,\n "batasPesanSatuanPerJam": 10\n }\n}',
   response: '{"jendela":{"mulai":8,"selesai":20},"jendelaPreset":{"mulai":7,"selesai":21},"sumberJendela":"sesi","zona":"Asia/Jakarta","buka":true,"msSampaiBuka":0,"bypass":false,"pesanSatuanIkut":false,"batasPesanSatuanPerJam":10,"pesanSatuanLuarJam1Jam":0}',
+ },
+ {
+  method: 'POST',
+  path: '/sessions/:id/kontak-dikenal',
+  desc: 'Cek status "dikenal" sejumlah nomor (maks 1000) bagi sesi ini, mis. untuk pratinjau kampanye. sumber: "inbox" = pernah mengirim pesan ke sesi ini, "tctoken" = punya token kontak tepercaya dari WhatsApp (mis. pernah chat di HP sebelum nomor ditautkan), null = kontak baru. Status dikenal berlaku per nomor pengirim, bukan per kontak. tokenDiperiksa=false berarti sesi tidak aktif sehingga token tidak bisa dicek. Token tidak pernah dikembalikan.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X POST ${API_BASE}/sessions/sess-mttrskn5/kontak-dikenal \\\n -H"X-API-Key: ${getUserApiKey()}" \\\n -H"Content-Type: application/json" \\\n -d '{"nomor":["6281234567890","089876543210"]}' | jq .ringkasan`,
+  body: '{\n"nomor": ["6281234567890", "089876543210"]\n}',
+  response: '{"sessionId":"sess-mttrskn5","tokenDiperiksa":true,"ringkasan":{"total":2,"dikenal":1,"inbox":0,"tctoken":1,"baru":1},"hasil":[{"nomor":"6281234567890","dikenal":true,"sumber":"tctoken"},{"nomor":"6289876543210","dikenal":false,"sumber":null}],"tidakValid":[]}',
  },
  {
   method: 'PUT',
@@ -816,7 +825,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
  method: 'POST',
  path: '/messages/send-bulk',
-  desc: 'Kirim ke banyak penerima sekaligus (maks 500 per request). Tiap penerima boleh punya isi sendiri: teks, media, atau lokasi. batchId opsional dari klien supaya pause/resume/clear punya sasaran stabil; dryRun=true memvalidasi tanpa memasukkan ke antrean. optIn=true menandai penerima sudah memberi izin (preset broadcast memberi anggaran kontak baru penuh hanya untuk batch opt-in). Blast selalu masuk antrean normal: priority high diabaikan karena jalur prioritas melewati guard anti-ban. Bentuk lama recipients[] + text tetap didukung.',
+  desc: 'Kirim ke banyak penerima sekaligus (maks 500 per request). Tiap penerima boleh punya isi sendiri: teks, media, atau lokasi. batchId opsional dari klien supaya pause/resume/clear punya sasaran stabil; dryRun=true memvalidasi tanpa memasukkan ke antrean. optIn=true menandai "penerima sudah mengenal nomor ini": penerima yang belum dikenal sistem diperlakukan sesuai setelan sesi kontakDitandai (dilonggarkan 3× atau ikut batas umum). Penerima yang sudah dikenal (pernah chat atau punya token kontak tepercaya) tidak memakai kuota kontak baru, dengan atau tanpa optIn. Blast selalu masuk antrean normal: priority high diabaikan karena jalur prioritas melewati guard anti-ban. Bentuk lama recipients[] + text tetap didukung.',
  auth: 'JWT atau X-API-Key',
  curl: `curl -s -X POST ${API_BASE}/messages/send-bulk \\\n -H"X-API-Key: ${getUserApiKey()}" \\\n -H"Content-Type: application/json" \\\n -d '{"sessionId":"auto","batchId":"camp_12","messages":[{"mode":"text","to":"6281234567890","text":"Halo Budi, promo khusus"},{"mode":"location","to":"6289876543210","latitude":-6.2,"longitude":106.8}]}' | jq .`,
  body: '{\n"sessionId":"auto",\n"batchId":"camp_12",\n"optIn": true,\n"messages":[\n  {"mode":"text","to":"6281234567890","text":"Halo Budi, promo khusus"},\n  {"mode":"media","to":"6289876543210","mediaType":"image","mediaUrl":"https://example.com/foto.jpg","caption":"Untuk Siti"},\n  {"mode":"location","to":"628111222333","latitude":-6.2088,"longitude":106.8456,"name":"Kantor"}\n]\n}',

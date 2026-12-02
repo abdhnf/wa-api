@@ -4,3 +4,4 @@ allowBuilds:
   protobufjs: true
 minimumReleaseAgeExclude:
   - nodemailer@10.0.14
+  - '@whiskeysockets/baileys@7.0.0'

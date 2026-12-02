@@ -77,6 +77,16 @@ export function simpanJamKirimSetelan(sessionId: string, setelan: SetelanJamKiri
   db.prepare('UPDATE sessions SET jam_kirim_setelan = ? WHERE id = ?').run(JSON.stringify(setelan), sessionId);
 }
 
+/** Mode batch bertanda "penerima sudah mengenal". Nilai tak dikenal = 'longgar'. */
+export function getKontakDitandai(sessionId: string): 'longgar' | 'batasUmum' {
+  const row = db.prepare('SELECT kontak_ditandai FROM sessions WHERE id = ?').get(sessionId) as any;
+  return row?.kontak_ditandai === 'batasUmum' ? 'batasUmum' : 'longgar';
+}
+
+export function simpanKontakDitandai(sessionId: string, mode: 'longgar' | 'batasUmum'): void {
+  db.prepare('UPDATE sessions SET kontak_ditandai = ? WHERE id = ?').run(mode, sessionId);
+}
+
 export function deleteSession(id: string): void {
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
 }

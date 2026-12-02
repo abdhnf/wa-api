@@ -26,7 +26,7 @@
  * - antiban/09-ban-recovery.ts  pemulihan berjenjang setelah ban
  * - antiban/10-reply-ratio.ts   rasio balasan
  * - antiban/11-contact-graph.ts handshake + lurk period (tidak dipakai di jalur kirim)
- * - antiban/12-kontak-baru.ts   anggaran kontak baru + reputasi + lonjakan blokir
+ * - antiban/12-kontak-baru.ts   anggaran kontak baru (inbox/tctoken/tanda batch) + reputasi + lonjakan blokir
  */
 export type { AntiBanConfig, AntiBanState } from './antiban/01-tipe.js';
 export { ANTIBAN_PRESETS, DEFAULT_ANTIBAN_CONFIG } from './antiban/02-preset.js';
@@ -35,11 +35,11 @@ export { gaussianJitter, normalizeContentForHash, msSampaiJamKirim } from './ant
 export { RateLimiter } from './antiban/04-rate-limiter.js';
 export { WarmUp } from './antiban/05-warmup.js';
 export { TimelockGuard } from './antiban/06-timelock.js';
-export { PresenceChoreographer } from './antiban/07-presence.js';
+export { PresenceChoreographer, bagiAnggaranJeda } from './antiban/07-presence.js';
 export { ReconnectThrottle } from './antiban/08-reconnect.js';
 export { BanRecoveryOrchestrator } from './antiban/09-ban-recovery.js';
 export { ReplyRatioGuard } from './antiban/10-reply-ratio.js';
 export { ContactGraphWarmer, DEFAULT_CONTACT_GRAPH_CONFIG } from './antiban/11-contact-graph.js';
 export type { ContactGraphConfig } from './antiban/11-contact-graph.js';
-export { KontakBaruGuard, DEFAULT_KONTAK_BARU_CONFIG } from './antiban/12-kontak-baru.js';
-export type { KontakBaruConfig } from './antiban/12-kontak-baru.js';
+export { KontakBaruGuard, DEFAULT_KONTAK_BARU_CONFIG, KALI_DITANDAI, MODE_KONTAK_DITANDAI_BAWAAN } from './antiban/12-kontak-baru.js';
+export type { KontakBaruConfig, ModeKontakDitandai, SumberDikenal, KategoriPenerima } from './antiban/12-kontak-baru.js';

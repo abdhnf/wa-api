@@ -21,6 +21,10 @@ export interface WhatsAppEngine {
   renameSession(sessionId: string, newName: string): Promise<SessionInfo>;
   /** Validasi apakah nomor terdaftar di WhatsApp */
   checkOnWhatsApp?(sessionId: string, phone: string): Promise<{ exists: boolean; jid?: string }>;
+  /** Token kontak tepercaya: berlaku sampai (ms), null = tidak ada, undefined = tidak diketahui. */
+  cekTokenKontak?(sessionId: string, phone: string): Promise<number | null | undefined>;
+  /** Jumlah kontak ber-tctoken aktif di penyimpanan auth sesi (untuk tampilan). */
+  hitungTokenKontak?(sessionId: string): number | undefined;
   /** Kirim sinyal typing presence (composing / paused / available) untuk human emulation */
   sendPresence?(sessionId: string, jid: string, presence: 'composing' | 'paused' | 'available'): Promise<void>;
   /** Presence global (online/offline) sesi. */
