@@ -42,8 +42,9 @@ export interface AntiBanPreset {
   /** Anggaran kontak baru (penerima yang belum pernah mengirim pesan ke kita). */
   kontakBaru: Partial<KontakBaruConfig>;
   /**
-   * Batas kontak baru untuk batch yang TIDAK ditandai opt-in. Hanya dipakai
-   * preset yang batas utamanya mengandaikan penerima sudah memberi izin.
+   * @deprecated Tidak dipakai preset bawaan lagi. Bila diisi, menjadi batas
+   * dasar kontak baru (pengganti `kontakBaru.maxPerHari/maxPerJam`); batch
+   * bertanda tetap diatur setelan sesi "kontak ditandai".
    */
   kontakBaruTanpaOptIn?: { maxPerHari: number; maxPerJam: number };
 }
@@ -100,7 +101,7 @@ export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
   broadcast: {
     id: 'broadcast',
     name: 'Broadcast / Notification',
-    description: 'Pengumuman ke daftar opt-in. Jeda 15-45 detik, 800 pesan & 200 kontak baru per hari (80 bila batch tidak opt-in), kirim 07.00-21.00.',
+    description: 'Pengumuman satu arah. Jeda 15-45 detik, 800 pesan & 80 kontak baru per hari (dilonggarkan untuk batch bertanda "penerima sudah mengenal"), kirim 07.00-21.00.',
     rateLimiter: {
       minDelayMs: 15_000,
       maxDelayMs: 45_000,
@@ -120,7 +121,9 @@ export const ANTIBAN_PRESETS: Record<string, AntiBanPreset> = {
     },
     contactGraph: { enabled: false },
     // Pengumuman satu arah wajar jarang dibalas: rasio rendah hanya diperingatkan.
-    kontakBaru: { enabled: true, maxPerHari: 200, maxPerJam: 30, minRasioBalasan: 0.05, rasioMenahan: false, ambangBlokir: 5 },
-    kontakBaruTanpaOptIn: { maxPerHari: 80, maxPerJam: 15 },
+    // Batas dasar 80/15. Batch bertanda "penerima sudah mengenal" diatur oleh
+    // setelan sesi (×3 atau batas umum), menggantikan kontakBaruTanpaOptIn lama
+    // (200/30 untuk opt-in, 80/15 tanpa) yang hanya berlaku di preset ini.
+    kontakBaru: { enabled: true, maxPerHari: 80, maxPerJam: 15, minRasioBalasan: 0.05, rasioMenahan: false, ambangBlokir: 5 },
   },
 };

@@ -494,7 +494,7 @@ export const App: React.FC = () => {
         <main key={activeTab} className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-4 lg:py-6 pb-24 lg:pb-6 wa-page-transition">
           {activeTab === 'playground' && <Playground onBukaSesi={() => handleSwitchTab('sessions')} />}
           {activeTab === 'monitor' && <RealtimeMonitor isAdmin={isAdmin} />}
-          {activeTab === 'sessions' && <SessionsPage />}
+          {activeTab === 'sessions' && <SessionsPage isAdmin={isAdmin} />}
           {activeTab === 'logs' && <ApiLogsPage isAdmin={isAdmin} showToast={notify} />}
           {activeTab === 'chatbot' && <ChatbotPage showToast={notify} />}
           {activeTab === 'webhooks' && <WebhooksPage showToast={notify} />}

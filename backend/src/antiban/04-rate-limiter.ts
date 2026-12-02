@@ -49,8 +49,9 @@ export class RateLimiter {
     const sinceLast = now - this.lastMessageTime;
     if (sinceLast < this.cfg.minDelayMs) delay = Math.max(delay, this.cfg.minDelayMs - sinceLast);
 
-    const typingDelay = Math.min(content.length * 30, 3000);
-    delay += gaussianJitter(typingDelay * 0.5, typingDelay);
+    // Dulu di sini ada "pajak ketik" ≤3 detik, padahal indikator mengetik
+    // dijalankan lagi penuh oleh pemanggil: jeda yang sama terbayar dua kali.
+    // Kini jeda ini adalah anggaran total; mengetik diambil dari dalamnya.
     return Math.round(delay);
   }
 

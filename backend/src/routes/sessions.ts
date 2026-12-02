@@ -11,7 +11,8 @@ import { requireJwt, requireAuth } from '../auth.js';
 import { db, getUserById, ringkasanBatch } from '../db.js';
 import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
-import { antiBanSettingsSchema, parseBody } from './schemas.js';
+import { antiBanSettingsSchema, kontakDikenalSchema, parseBody } from './schemas.js';
+import { normalisasiNomor } from '../phone.js';
 import { engine, manager } from './konteks.js';
 import type { FastifyInstance } from 'fastify';
 
@@ -238,7 +239,7 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
 
     const sebelum = manager.getAntiBanSettings(id, { isAdmin });
     if (!sebelum) return reply.code(404).send({ error: 'Session tidak ditemukan' });
-    catatNilaiSebelum(req, { preset: sebelum.preset, jamKirim: sebelum.jamKirim });
+    catatNilaiSebelum(req, { preset: sebelum.preset, jamKirim: sebelum.jamKirim, kontakDitandai: sebelum.kontakDitandai.mode });
 
     try {
       if (data.config) {
@@ -249,10 +250,44 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
       if (data.jamKirim) {
         manager.setJamKirimSetelan(id, data.jamKirim);
       }
+      if (data.kontakDitandai) {
+        manager.setKontakDitandai(id, data.kontakDitandai);
+      }
     } catch (err: any) {
       return reply.code(500).send({ error: err.message || 'Gagal mengubah setelan anti-ban' });
     }
     return { success: true, ...manager.getAntiBanSettings(id, { isAdmin }) };
+  });
+
+  /**
+   * Status "dikenal" sejumlah nomor bagi sesi ini (maks 1000 per panggilan),
+   * untuk pratinjau kampanye. Sumber: `inbox` (pernah mengirim pesan ke sesi
+   * ini) atau `tctoken` (token kontak tepercaya WhatsApp). Token tidak pernah
+   * dikembalikan. Nomor yang tidak valid dilaporkan di `tidakValid`.
+   */
+  app.post('/api/v1/sessions/:id/kontak-dikenal', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakSesi(req.apiKeyUser, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    const parsed = parseBody(kontakDikenalSchema, req.body);
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+
+    const tidakValid: string[] = [];
+    const unik = new Set<string>();
+    for (const n of parsed.data.nomor) {
+      const norm = normalisasiNomor(n);
+      if (norm) unik.add(norm);
+      else tidakValid.push(n);
+    }
+    const { tokenDiperiksa, hasil } = await manager.cekKontakDikenal(id, [...unik]);
+    const ringkasan = {
+      total: hasil.length,
+      dikenal: hasil.filter((h) => h.dikenal).length,
+      inbox: hasil.filter((h) => h.sumber === 'inbox').length,
+      tctoken: hasil.filter((h) => h.sumber === 'tctoken').length,
+      baru: hasil.filter((h) => !h.dikenal).length,
+    };
+    return { sessionId: id, tokenDiperiksa, ringkasan, hasil, tidakValid };
   });
 
   /**

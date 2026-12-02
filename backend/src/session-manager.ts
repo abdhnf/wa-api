@@ -12,8 +12,8 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim } from './db.js';
-import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, type AntiBanPreset, type AntiBanState } from './antiban.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai } from './db.js';
+import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, bagiAnggaranJeda, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, KALI_DITANDAI, type AntiBanPreset, type AntiBanState, type ModeKontakDitandai, type SumberDikenal } from './antiban.js';
 import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
 import { HealthMonitor } from './health.js';
@@ -392,8 +392,48 @@ export class SessionManager {
   }
 
   /** Konteks anggaran kontak baru: umur nomor dari warm-up + batas pengganti. */
-  private konteksKontakBaru(ab: { warmup: WarmUp }, batas?: { maxPerHari: number; maxPerJam: number }) {
-    return { faktorUmur: ab.warmup.faktorKontakBaru(), msKeHariBerikut: ab.warmup.msKeHariBerikut(), batas };
+  private konteksKontakBaru(
+    ab: { warmup: WarmUp; batasTanpaOptIn?: { maxPerHari: number; maxPerJam: number } },
+    tanda?: { ditandai: boolean; modeDitandai: ModeKontakDitandai },
+  ) {
+    return {
+      faktorUmur: ab.warmup.faktorKontakBaru(),
+      msKeHariBerikut: ab.warmup.msKeHariBerikut(),
+      // Batas dasar: kontakBaruTanpaOptIn (usang) bila preset masih mengisinya.
+      batas: ab.batasTanpaOptIn,
+      ...tanda,
+    };
+  }
+
+  private cacheJumlahToken = new Map<string, { n: number | null; pada: number }>();
+  /** Jumlah kontak ber-tctoken aktif, di-cache 5 menit. null = tidak diketahui. */
+  private jumlahTokenKontak(sessionId: string): number | null {
+    const c = this.cacheJumlahToken.get(sessionId);
+    if (c && Date.now() - c.pada < 5 * 60_000) return c.n;
+    let n: number | null = null;
+    try {
+      n = this.engine.hitungTokenKontak?.(sessionId) ?? null;
+    } catch {
+      n = null;
+    }
+    this.cacheJumlahToken.set(sessionId, { n, pada: Date.now() });
+    return n;
+  }
+
+  /**
+   * Pastikan status tctoken nomor ini sudah diketahui guard sebelum dinilai.
+   * Hasil negatif di-cache 15 menit oleh guard; kegagalan engine diabaikan
+   * (nomor diperlakukan belum dikenal, yang lebih aman).
+   */
+  private async muatTokenKontak(sessionId: string, ab: { kontakBaru: KontakBaruGuard }, nomor: string): Promise<void> {
+    if (typeof this.engine.cekTokenKontak !== 'function') return;
+    if (!ab.kontakBaru.perluCekToken(nomor)) return;
+    try {
+      const sampai = await this.engine.cekTokenKontak(sessionId, nomor);
+      if (sampai !== undefined) ab.kontakBaru.catatToken(nomor, sampai);
+    } catch {
+      // Tidak diketahui: tidak dicatat, dicoba lagi pada pesan berikutnya.
+    }
   }
 
   /** Operator sudah melanjutkan antrean manual saat risiko critical. */
@@ -1331,6 +1371,12 @@ export class SessionManager {
           ...ab.kontakBaru.getStats(this.konteksKontakBaru(ab)),
           config: ab.kontakBaru.getConfig(),
           batasTanpaOptIn: ab.batasTanpaOptIn ?? null,
+          modeDitandai: getKontakDitandai(sessionId),
+          kaliDitandai: KALI_DITANDAI,
+          // Jumlah kontak ber-token dari penyimpanan Baileys (bisa tumpang
+          // tindih dengan kontakDikenal/inbox). kontakDikenalToken hanya
+          // menghitung token yang sudah dicek guard sejak proses berjalan.
+          kontakBerToken: this.jumlahTokenKontak(sessionId),
         },
         jamKirim: this.statusJamKirim(sessionId),
         healthDiakuiSampai: this.healthDiakui(sessionId) ? this.healthDiakuiSampai.get(sessionId) : null,
@@ -1529,6 +1575,33 @@ export class SessionManager {
         batasTanpaOptIn: kb.batasTanpaOptIn,
         dihentikanSampai: kb.blokirStopSampai,
         peringatan: kb.faktor?.peringatan ?? null,
+        // inbox dan tctoken bisa tumpang tindih (kebanyakan kontak yang pernah chat juga ber-token).
+        kontakDikenal: { inbox: kb.kontakDikenal, tctoken: kb.kontakBerToken ?? kb.kontakDikenalToken },
+      },
+      // Perlakuan batch bertanda "penerima sudah mengenal nomor ini" (optIn).
+      kontakDitandai: {
+        mode: kb.modeDitandai,
+        kali: kb.kaliDitandai,
+        // Kuota yang BENAR-BENAR berlaku untuk batch bertanda saat ini:
+        // null = tanpa kuota kontak baru (batasUmum & kelonggaran aktif);
+        // saat kelonggaran dicabut sama dengan kuota kontak baru biasa.
+        kuotaHari: !kb.kelonggaran.aktif ? kb.anggaranHari : kb.modeDitandai === 'batasUmum' ? null : kb.anggaranHari * kb.kaliDitandai,
+        kuotaJam: !kb.kelonggaran.aktif ? kb.anggaranJam : kb.modeDitandai === 'batasUmum' ? null : kb.anggaranJam * kb.kaliDitandai,
+        kelonggaranAktif: kb.kelonggaran.aktif,
+        alasanDicabut: kb.kelonggaran.alasan,
+        dicabutSampai: kb.kelonggaran.dicabutSampai,
+        opsi: [
+          {
+            id: 'longgar',
+            label: `Dilonggarkan ${kb.kaliDitandai}×`,
+            keterangan: `Penerima yang belum dikenal sistem di batch bertanda boleh dikirimi ${kb.kaliDitandai}× kuota kontak baru. Bila tanda ternyata keliru dan penerima melapor, kerusakan tetap terbatas.`,
+          },
+          {
+            id: 'batasUmum',
+            label: 'Ikut batas umum sesi',
+            keterangan: 'Batch bertanda tidak memakai kuota kontak baru, hanya batas umum sesi (per menit/jam/hari). Paling cepat; risiko pembatasan atau blokir WhatsApp ditanggung yang menandai.',
+          },
+        ],
       },
       replyRatio: {
         enabled: rr.enabled !== false,
@@ -1549,8 +1622,51 @@ export class SessionManager {
         ubahPreset: true,
         ubahCustom: opsi.isAdmin,
         ubahJamKirim: true,
+        ubahKontakDitandai: true,
       },
     };
+  }
+
+  /**
+   * Ubah perlakuan batch bertanda. Bila antrean sedang dijeda guard karena
+   * kuota kontak baru, jeda itu dilepas supaya setelan baru langsung dinilai.
+   */
+  setKontakDitandai(sessionId: string, mode: ModeKontakDitandai) {
+    simpanKontakDitandai(sessionId, mode);
+    const jeda = this.pausedSessions.get(sessionId);
+    if (jeda?.isPaused && jeda.sumber !== 'manual' && !jeda.semua && /kontak (baru|bertanda)/i.test(jeda.reason ?? '')) {
+      console.log(`[session:${sessionId}] Setelan kontak ditandai berubah, jeda kuota kontak baru dilepas untuk dinilai ulang.`);
+      this.resumeQueue(sessionId);
+    }
+  }
+
+  /**
+   * Status "dikenal" sejumlah nomor untuk sesi ini, untuk pratinjau kampanye
+   * di klien. Hanya sumbernya yang dikembalikan, bukan token.
+   * `tokenDiperiksa: false` = sesi tidak aktif, sehingga tctoken tidak bisa
+   * dicek dan nomor tanpa riwayat inbox tampil belum dikenal.
+   */
+  async cekKontakDikenal(sessionId: string, nomor: string[]): Promise<{
+    tokenDiperiksa: boolean;
+    hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null }[];
+  }> {
+    const ab = this.getAntiBan(sessionId);
+    let tokenDiperiksa = typeof this.engine.cekTokenKontak === 'function';
+    const hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null }[] = [];
+    for (const n of nomor) {
+      if (tokenDiperiksa && ab.kontakBaru.perluCekToken(n)) {
+        try {
+          const sampai = await this.engine.cekTokenKontak!(sessionId, n);
+          if (sampai === undefined) tokenDiperiksa = false;
+          else ab.kontakBaru.catatToken(n, sampai);
+        } catch {
+          tokenDiperiksa = false;
+        }
+      }
+      const sumber = ab.kontakBaru.sumberDikenal(n);
+      hasil.push({ nomor: n, dikenal: sumber !== null, sumber });
+    }
+    return { tokenDiperiksa, hasil };
   }
 
   resetReplyRatioCooldown(sessionId: string, jid?: string) {
@@ -1808,11 +1924,13 @@ export class SessionManager {
           }
 
           if (!blocked) {
-            // Kontak dikenal (pernah mengirim pesan ke kita) tetap boleh dikirimi
-            // saat timelock: 463 hanya membatasi kontak baru.
+            // Kontak dikenal (pernah mengirim pesan ke kita, atau punya tctoken)
+            // tetap boleh dikirimi saat timelock: 463 hanya membatasi kontak baru,
+            // dan tctoken justru yang dipakai server untuk membedakannya.
+            await this.muatTokenKontak(sessionId, ab, msg.to);
             const timelockDecision = evaluateGuard(
               { ...decisionBase, guard: 'timelock' },
-              () => ab.timelock.canSend(jid),
+              () => (ab.kontakBaru.sumberDikenal(msg.to) === 'tctoken' ? { allowed: true } : ab.timelock.canSend(jid)),
               { allowReason: 'Tidak ada timelock 463 aktif, atau penerima kontak dikenal' },
             );
             if (!timelockDecision.allowed) {
@@ -1849,18 +1967,38 @@ export class SessionManager {
             // 4h. Anggaran kontak baru — menggantikan contact graph, yang
             // "handshake"-nya hanya penundaan dan selalu dilewati blast karena
             // setiap penerima otomatis di-whitelist batch-nya sendiri.
-            const batas = msg.optIn ? undefined : ab.batasTanpaOptIn;
-            const kb = ab.kontakBaru.canSend(msg.to, this.konteksKontakBaru(ab, batas));
+            //
+            // Urutan: dikenal (inbox) → dikenal (tctoken) → batch bertanda
+            // "penerima sudah mengenal" (optIn) → kontak baru.
+            await this.muatTokenKontak(sessionId, ab, msg.to);
+            const modeDitandai = getKontakDitandai(sessionId);
+            const kb = ab.kontakBaru.canSend(
+              msg.to,
+              this.konteksKontakBaru(ab, { ditandai: Boolean(msg.optIn), modeDitandai }),
+            );
             const kbCfg = ab.kontakBaru.getConfig();
+            const alasanLolos = (() => {
+              if (kb.kategori === 'inbox') return 'Kontak dikenal (pernah mengirim pesan ke sesi ini)';
+              if (kb.kategori === 'tctoken') return 'Kontak dikenal (punya token kontak tepercaya WhatsApp)';
+              if (kb.metrics.enabled === false) return 'Anggaran kontak baru tidak aktif';
+              if (kb.metrics.sudahDihitung) return 'Nomor ini sudah dihitung dalam 24 jam terakhir';
+              if (kb.kategori === 'ditandai' && kb.metrics.kelonggaranAktif && modeDitandai === 'batasUmum') return 'Batch bertanda "penerima sudah mengenal": ikut batas umum sesi';
+              const label = kb.kategori === 'ditandai' && kb.metrics.kelonggaranAktif ? `Kontak bertanda masih dalam kuota ×${KALI_DITANDAI}` : 'Kontak baru masih dalam kuota';
+              return `${label} (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`;
+            })();
             recordGuardDecision({
               ...decisionBase,
               guard: 'kontakBaru',
               decision: kb.allowed ? 'allow' : 'block',
-              reason: kb.allowed
-                ? (kb.metrics.dikenal ? 'Kontak dikenal (pernah mengirim pesan)' : `Kontak baru masih dalam kuota (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`)
-                : kb.reason ?? 'Kuota kontak baru habis',
-              metrics: { ...kb.metrics, optIn: Boolean(msg.optIn) },
-              threshold: { maxPerHari: batas?.maxPerHari ?? kbCfg.maxPerHari, maxPerJam: batas?.maxPerJam ?? kbCfg.maxPerJam, minRasioBalasan: kbCfg.minRasioBalasan },
+              reason: kb.allowed ? alasanLolos : kb.reason ?? 'Kuota kontak baru habis',
+              metrics: { ...kb.metrics, kategori: kb.kategori, optIn: Boolean(msg.optIn) },
+              threshold: {
+                maxPerHari: ab.batasTanpaOptIn?.maxPerHari ?? kbCfg.maxPerHari,
+                maxPerJam: ab.batasTanpaOptIn?.maxPerJam ?? kbCfg.maxPerJam,
+                kaliDitandai: KALI_DITANDAI,
+                modeDitandai,
+                minRasioBalasan: kbCfg.minRasioBalasan,
+              },
             });
             if (!kb.allowed) {
               blocked = { reason: `🆕 ${kb.reason}`, retryInMs: kb.retryInMs };
@@ -2030,31 +2168,42 @@ export class SessionManager {
             break;
           }
 
+          // Satu anggaran waktu per pesan: jeda acak preset (+ kontak baru),
+          // disesuaikan faktor reconnect & jam, lalu dibagi menjadi diam →
+          // mengetik → kirim. Durasi mengetik diambil dari DALAM anggaran ini.
+          // Dulu mengetik (berdasar panjang pesan × faktor jam sampai ×6)
+          // ditambahkan setelah jeda yang sudah dibatasi 60 detik, sehingga satu
+          // pesan blast bisa tertahan 1,5–4 menit dan perkiraan di panel meleset.
           let totalDelay = delayCheck.delayMs;
           const distraction = ab.presence.shouldPauseForDistraction();
           const reconnectMult = Math.max(0.2, ab.reconnect.multiplier || 1);
+          const faktorJam = ab.presence.getCircadianMultiplier();
           // Distraksi manusiawi tidak boleh dibagi dengan faktor reconnect agar tidak meledak menjadi jam-jaman
-          totalDelay = Math.round(totalDelay / reconnectMult) + (distraction.pause ? distraction.durationMs : 0);
-          // Safety Cap: pacing blast per pesan dibatasi maksimal 60 detik agar antrean tidak tersendat berjam-jam
+          totalDelay = Math.round((totalDelay / reconnectMult) * faktorJam) + (distraction.pause ? distraction.durationMs : 0);
+          // Safety Cap: total per pesan (termasuk mengetik) maksimal 60 detik
           totalDelay = Math.min(totalDelay, 60_000);
 
+          // Blast meniru admin yang menempel teks: indikator mengetik singkat.
+          const { diamMs, rencana } = bagiAnggaranJeda(
+            totalDelay,
+            ab.presence.computeTypingPlan(content.length, 'tempel'),
+          );
+          const bisaPresence = typeof this.engine.sendPresence === 'function';
+          // Tanpa dukungan presence, seluruh anggaran dipakai diam.
+          const jedaDiam = bisaPresence ? diamMs : totalDelay;
+
           msg.jitterDelayMs = totalDelay;
-          if (totalDelay > 0) {
-            updateMessageStatus(msg.id, 'pacing', undefined, totalDelay);
-            if (totalDelay > 3000) {
-              console.log(`[session:${sessionId}] ⏳ Pacing jeda aman ${Math.round(totalDelay / 1000)}s sebelum mengirim pesan ${msg.id}...`);
-            }
-            await new Promise((r) => setTimeout(r, totalDelay));
-          } else {
-            updateMessageStatus(msg.id, 'pacing', undefined, 0);
+          updateMessageStatus(msg.id, 'pacing', undefined, totalDelay);
+          if (totalDelay > 3000) {
+            console.log(`[session:${sessionId}] ⏳ Pacing ${Math.round(totalDelay / 1000)}s (diam ${Math.round(jedaDiam / 1000)}s + mengetik) sebelum mengirim pesan ${msg.id}...`);
           }
+          if (jedaDiam > 0) await new Promise((r) => setTimeout(r, jedaDiam));
 
           // Human Typing Presence
-          const plan = ab.presence.computeTypingPlan(content.length);
-          if (typeof this.engine.sendPresence === 'function') {
+          if (bisaPresence) {
             try {
-              for (const step of plan) {
-                await this.engine.sendPresence(sessionId, jid, step.state);
+              for (const step of rencana) {
+                await this.engine.sendPresence!(sessionId, jid, step.state);
                 if (step.durationMs > 0) await new Promise((r) => setTimeout(r, step.durationMs));
               }
             } catch {}
@@ -2159,13 +2308,28 @@ export class SessionManager {
     return s;
   }
 
+  /**
+   * Perkiraan lama antrean habis, memakai model anggaran jeda yang sama dengan
+   * processQueue: rata-rata jeda preset × faktor jam (maks 60 s), tetapi tidak
+   * lebih cepat dari kuota per jam. Dulu dipatok 3,5 s per pesan sehingga
+   * perkiraan di panel jauh lebih pendek dari kenyataan.
+   */
+  private perkiraanTungguDetik(sessionId: string, normal: number, prioritas: number): number {
+    const ab = this.antiban.get(sessionId);
+    const cfg = ab ? ab.rateLimiter.getConfig() : { ...DEFAULT_ANTIBAN_CONFIG, ...config.antiBan };
+    const faktorJam = ab ? ab.presence.getCircadianMultiplier() : 1;
+    const rataJeda = Math.min(60, (((cfg.minDelayMs + cfg.maxDelayMs) / 2) / 1000) * faktorJam);
+    const perPesan = Math.max(rataJeda, 3600 / Math.max(1, cfg.maxPerHour));
+    return Math.round(normal * perPesan + prioritas * 5);
+  }
+
   async listSessions(filterUserId?: string): Promise<SessionInfo[]> {
     const sessions = await this.engine.listSessions();
     for (const s of sessions) upsertSession(s);
     const list = dbListSessions(filterUserId);
     return list.map((s) => {
       const q = this.getQueueStatus(s.id);
-      const estSeconds = Math.round(q.pendingCount * 3.5);
+      const estSeconds = this.perkiraanTungguDetik(s.id, q.pendingCount, q.priorityPendingCount);
       return {
         ...s,
         queue: {

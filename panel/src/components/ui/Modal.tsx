@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { X, AlertTriangle, Loader2 } from 'lucide-react';
 
 /**
@@ -52,29 +52,55 @@ export const Modal: React.FC<ModalProps> = ({
 }) => {
   const kotakRef = useRef<HTMLDivElement>(null);
   const pemicuRef = useRef<HTMLElement | null>(null);
+  // onClose/busy dibaca lewat ref: pemanggil biasanya mengirim fungsi inline
+  // yang identitasnya berganti tiap render. Kalau keduanya jadi dependensi
+  // efek, fokus ditarik balik ke kotak modal setiap kali halaman di belakang
+  // re-render (mis. polling), sehingga input yang sedang diketik kehilangan fokus.
+  const onCloseRef = useRef(onClose);
+  const busyRef = useRef(busy);
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+    busyRef.current = busy;
+  });
 
   useEffect(() => {
     if (!open) return;
 
     pemicuRef.current = document.activeElement as HTMLElement | null;
-    kotakRef.current?.focus();
+    // Elemen bertanda `data-autofocus` di dalam modal mendapat fokus pertama;
+    // `autoFocus` milik React tidak dipakai karena berjalan sebelum efek ini
+    // sempat mencatat pemicunya.
+    const awal = kotakRef.current?.querySelector<HTMLElement>('[data-autofocus]');
+    (awal ?? kotakRef.current)?.focus();
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
+      if (e.key === 'Escape' && !busyRef.current) onCloseRef.current();
     };
     document.addEventListener('keydown', onKey);
 
     // Kunci scroll latar: tanpa ini halaman di belakang ikut bergeser saat
     // modal dibuka, dan posisi gulir tidak kembali setelah ditutup.
-    const overflowLama = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    //
+    // Dikunci di <html>, bukan <body>. Karena html memakai `overflow-x: clip`
+    // (index.css), overflow body tidak diteruskan ke viewport: `body
+    // { overflow: hidden }` menjadikan body kontainer scroll sendiri, sehingga
+    // sidebar & header `sticky` kehilangan acuan dan meloncat ke posisi
+    // awalnya saat halaman sedang digulir. Ruang scrollbar dipertahankan
+    // (`scrollbar-gutter: stable`) hanya bila scrollbar memang memakan lebar;
+    // pada scrollbar overlay (macOS, HP) gutter justru menyempitkan konten.
+    const html = document.documentElement;
+    const overflowLama = html.style.overflow;
+    const gutterLama = html.style.scrollbarGutter;
+    if (window.innerWidth - html.clientWidth > 0) html.style.scrollbarGutter = 'stable';
+    html.style.overflow = 'hidden';
 
     return () => {
       document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = overflowLama;
+      html.style.overflow = overflowLama;
+      html.style.scrollbarGutter = gutterLama;
       pemicuRef.current?.focus?.();
     };
-  }, [open, busy, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

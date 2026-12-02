@@ -9,11 +9,27 @@ import { MS } from './03-util.js';
  * total pesan per menit/jam/hari, sehingga blast ke 1.000 nomor asing dan
  * 1.000 balasan ke pelanggan diperlakukan sama.
  *
- * Definisi:
- * - "dikenal"     = pernah mengirim pesan ke kita (dari inbox). Pernah KITA
- *                   kirimi tidak cukup.
- * - "kontak baru" = penerima yang belum dikenal. Satu nomor dihitung sekali
- *                   per 24 jam, walau dikirimi beberapa pesan.
+ * Klasifikasi penerima, diperiksa berurutan:
+ * 1. "dikenal (inbox)"   = pernah mengirim pesan ke sesi ini.
+ * 2. "dikenal (tctoken)" = server WhatsApp memberi token kontak tepercaya
+ *                          (trusted contact token) untuk nomor ini, mis. dari
+ *                          percakapan di HP sebelum sesi ditautkan. Pernah KITA
+ *                          kirimi saja tidak memberi token.
+ *    Keduanya tidak memakai anggaran kontak baru.
+ * 3. "ditandai"          = belum dikenal sistem, tetapi batch-nya ditandai user
+ *                          "penerima sudah mengenal nomor ini" (`optIn`).
+ *                          Mode sesi: `longgar` = batas ×3, `batasUmum` = tidak
+ *                          memakai anggaran (hanya batas umum sesi).
+ * 4. "kontak baru"       = selain di atas; batas dasar.
+ *
+ * Semua kontak baru (ditandai atau tidak) masuk SATU wadah pemakaian 24 jam.
+ * Yang berbeda hanya batas yang berlaku untuk pesan itu. Satu nomor dihitung
+ * sekali per 24 jam, walau dikirimi beberapa pesan.
+ *
+ * Kelonggaran tanda dicabut (pesan bertanda diperlakukan seperti kontak baru
+ * biasa) selama 24 jam setelah sanksi 463/475, dan selama rasio balasan
+ * sedang memotong anggaran. Penghentian total (lonjakan blokir, nomor awal
+ * warm-up) berlaku untuk semua kontak baru, bertanda atau tidak.
  *
  * Anggaran = batas preset × faktor umur nomor × faktor reputasi × faktor blokir.
  * Kontak baru yang membalas dalam 72 jam mengembalikan kreditnya, jadi kampanye
@@ -26,13 +42,13 @@ export interface KontakBaruConfig {
   maxPerHari?: number;
   /** Batas kontak baru per jam sebelum dikali faktor. */
   maxPerJam?: number;
-  /** Rasio balasan kontak baru (7 hari) yang dianggap sehat. */
+  /** Rasio balasan kontak baru (dikirimi 1-7 hari lalu) yang dianggap sehat. */
   minRasioBalasan?: number;
   /** false = rasio rendah hanya diperingatkan, anggaran tidak dipotong. */
   rasioMenahan?: boolean;
   /** Kenaikan jumlah kontak yang memblokir kita dalam 24 jam yang menghentikan kontak baru. */
   ambangBlokir?: number;
-  /** Jumlah kontak baru minimal (7 hari) sebelum rasio balasan dinilai. */
+  /** Jumlah kontak baru minimal (dikirimi 1-7 hari lalu) sebelum rasio balasan dinilai. */
   minSampelRasio?: number;
 }
 
@@ -46,7 +62,22 @@ export const DEFAULT_KONTAK_BARU_CONFIG: Required<KontakBaruConfig> = {
   minSampelRasio: 20,
 };
 
+/** Pengali batas kontak baru untuk batch bertanda pada mode `longgar`. */
+export const KALI_DITANDAI = 3;
+/** Mode perlakuan batch yang ditandai "penerima sudah mengenal nomor ini". */
+export type ModeKontakDitandai = 'longgar' | 'batasUmum';
+export const MODE_KONTAK_DITANDAI_BAWAAN: ModeKontakDitandai = 'longgar';
+/** Lama kelonggaran tanda dicabut setelah sanksi 463/475. */
+const LAMA_CABUT_KELONGGARAN_MS = MS.DAY;
+/** Hasil "tidak punya tctoken" disimpan sebentar agar tidak dicek ulang tiap pesan. */
+const CACHE_TANPA_TOKEN_MS = 15 * MS.MIN;
+
+export type SumberDikenal = 'inbox' | 'tctoken';
+export type KategoriPenerima = SumberDikenal | 'ditandai' | 'baru';
+
 const JENDELA_KREDIT_MS = 72 * MS.HOUR;
+/** Kontak baru baru dinilai untuk rasio balasan setelah diberi waktu membalas. */
+const MASA_TUNGGU_BALASAN_MS = MS.DAY;
 const JENDELA_REPUTASI_MS = 7 * MS.DAY;
 const LAMA_STOP_BLOKIR_MS = MS.DAY;
 
@@ -63,6 +94,10 @@ export interface KonteksKontakBaru {
   msKeHariBerikut: number;
   /** Batas pengganti (mis. batch broadcast tanpa opt-in). */
   batas?: { maxPerHari: number; maxPerJam: number };
+  /** Batch ditandai user: "penerima sudah mengenal nomor ini". */
+  ditandai?: boolean;
+  /** Mode perlakuan batch bertanda (setelan sesi). */
+  modeDitandai?: ModeKontakDitandai;
 }
 
 export interface FaktorAnggaran {
@@ -77,6 +112,11 @@ export interface FaktorAnggaran {
 export class KontakBaruGuard {
   private config: Required<KontakBaruConfig>;
   private dikenal = new Set<string>();
+  /** Nomor ber-tctoken aktif → berlaku sampai (ms). Tidak disimpan: dicek ulang dari Baileys. */
+  private dikenalToken = new Map<string, number>();
+  /** Nomor yang terakhir dicek tidak punya tctoken → kapan dicek. */
+  private tanpaToken = new Map<string, number>();
+  private kelonggaranDicabutSampai: number | null = null;
   private kirim: CatatanKirim[] = [];
   private riwayatBlokir: { pada: number; jumlah: number }[] = [];
   private blokirStopSampai: number | null = null;
@@ -87,7 +127,51 @@ export class KontakBaruGuard {
   }
 
   isDikenal(nomor: string): boolean {
-    return this.dikenal.has(nomor);
+    return this.sumberDikenal(nomor) !== null;
+  }
+
+  /** Dari mana nomor ini dikenal; null = belum dikenal sistem. */
+  sumberDikenal(nomor: string, now = Date.now()): SumberDikenal | null {
+    if (this.dikenal.has(nomor)) return 'inbox';
+    const sampai = this.dikenalToken.get(nomor);
+    if (sampai !== undefined) {
+      if (sampai > now) return 'tctoken';
+      this.dikenalToken.delete(nomor);
+    }
+    return null;
+  }
+
+  /** Perlu menanyakan tctoken ke engine: belum dikenal dan belum dicek baru-baru ini. */
+  perluCekToken(nomor: string, now = Date.now()): boolean {
+    if (this.sumberDikenal(nomor, now)) return false;
+    const dicek = this.tanpaToken.get(nomor);
+    return dicek === undefined || now - dicek >= CACHE_TANPA_TOKEN_MS;
+  }
+
+  /** Simpan hasil cek tctoken. `berlakuSampai` null = tidak punya token aktif. */
+  catatToken(nomor: string, berlakuSampai: number | null, now = Date.now()): void {
+    if (!nomor) return;
+    if (berlakuSampai !== null && berlakuSampai > now) {
+      this.dikenalToken.set(nomor, berlakuSampai);
+      this.tanpaToken.delete(nomor);
+    } else {
+      this.dikenalToken.delete(nomor);
+      this.tanpaToken.set(nomor, now);
+      if (this.tanpaToken.size > 20_000) {
+        for (const [n, t] of this.tanpaToken) if (now - t >= CACHE_TANPA_TOKEN_MS) this.tanpaToken.delete(n);
+      }
+    }
+  }
+
+  /**
+   * Kelonggaran batch bertanda berlaku? Tidak bila baru kena 463/475 atau
+   * rasio balasan sedang memotong anggaran.
+   */
+  statusKelonggaran(faktor: FaktorAnggaran, now = Date.now()): { aktif: boolean; alasan: string | null; dicabutSampai: number | null } {
+    const dicabutSampai = this.kelonggaranDicabutSampai && this.kelonggaranDicabutSampai > now ? this.kelonggaranDicabutSampai : null;
+    if (dicabutSampai) return { aktif: false, alasan: 'Kelonggaran dicabut 24 jam: WhatsApp membatasi kontak baru (463/475)', dicabutSampai };
+    if (faktor.reputasi < 1) return { aktif: false, alasan: 'Kelonggaran dicabut: rasio balasan kontak baru rendah', dicabutSampai: null };
+    return { aktif: true, alasan: null, dicabutSampai: null };
   }
 
   /** Nomor ini mengirim pesan ke kita: jadi dikenal, dan kredit kontak barunya kembali. */
@@ -107,7 +191,7 @@ export class KontakBaruGuard {
 
   /** Catat pengiriman. Hanya kontak baru yang belum dihitung dalam 24 jam yang memakai anggaran. */
   catatTerkirim(nomor: string): void {
-    if (this.dikenal.has(nomor)) return;
+    if (this.isDikenal(nomor)) return;
     const now = Date.now();
     this.bersihkan(now);
     if (this.kirim.some((c) => c.nomor === nomor && now - c.pada < MS.DAY)) return;
@@ -131,14 +215,23 @@ export class KontakBaruGuard {
 
   /** Sanksi resmi WhatsApp (463/475), hanya untuk statistik 7 hari di panel. */
   catatSanksi(kode: string): void {
-    this.sanksi.push({ pada: Date.now(), kode });
+    const now = Date.now();
+    this.sanksi.push({ pada: now, kode });
+    // Sanksi resmi = WhatsApp menilai kita terlalu banyak menghubungi orang
+    // baru. Tanda "penerima sudah mengenal" dari user tidak lagi dipercaya.
+    this.kelonggaranDicabutSampai = now + LAMA_CABUT_KELONGGARAN_MS;
   }
 
   faktor(ctx: Pick<KonteksKontakBaru, 'faktorUmur'>): FaktorAnggaran {
     const now = Date.now();
     this.bersihkan(now);
-    const sampel = this.kirim.length;
-    const dibalas = this.kirim.filter((c) => c.dibalasPada).length;
+    // Hanya kontak yang dikirimi 1-7 hari lalu yang dinilai. Dulu kontak yang
+    // baru saja dikirimi ikut dihitung, sehingga 20 kiriman dalam satu jam
+    // (belum ada yang sempat membalas) langsung terbaca rasio 0% dan kuota
+    // terpotong ke 1/4 di tengah kampanye.
+    const dinilai = this.kirim.filter((c) => now - c.pada >= MASA_TUNGGU_BALASAN_MS);
+    const sampel = dinilai.length;
+    const dibalas = dinilai.filter((c) => c.dibalasPada).length;
     const rasioBalasan = sampel > 0 ? dibalas / sampel : null;
 
     let reputasi = 1;
@@ -161,21 +254,29 @@ export class KontakBaruGuard {
     return { hari, jam, faktor: f };
   }
 
-  canSend(nomor: string, ctx: KonteksKontakBaru): { allowed: boolean; reason?: string; retryInMs: number; metrics: Record<string, unknown> } {
-    if (!this.config.enabled) return { allowed: true, retryInMs: 0, metrics: { enabled: false } };
-    if (this.dikenal.has(nomor)) return { allowed: true, retryInMs: 0, metrics: { dikenal: true } };
-
+  canSend(nomor: string, ctx: KonteksKontakBaru): { allowed: boolean; reason?: string; retryInMs: number; kategori: KategoriPenerima; metrics: Record<string, unknown> } {
     const now = Date.now();
+    const sumber = this.sumberDikenal(nomor, now);
+    const kategoriAwal: KategoriPenerima = sumber ?? (ctx.ditandai ? 'ditandai' : 'baru');
+    if (!this.config.enabled) return { allowed: true, retryInMs: 0, kategori: kategoriAwal, metrics: { enabled: false } };
+    if (sumber) return { allowed: true, retryInMs: 0, kategori: sumber, metrics: { dikenal: true, sumber } };
+
     const { hari, jam, faktor } = this.anggaran(ctx);
+    const mode = ctx.modeDitandai ?? MODE_KONTAK_DITANDAI_BAWAAN;
+    const kelonggaran = ctx.ditandai ? this.statusKelonggaran(faktor, now) : null;
+    const longgar = Boolean(kelonggaran?.aktif);
+    const kategori: KategoriPenerima = ctx.ditandai ? 'ditandai' : 'baru';
+    const dasar = { kategori, ditandai: Boolean(ctx.ditandai), mode: ctx.ditandai ? mode : null, kelonggaranAktif: longgar, alasanTanpaKelonggaran: kelonggaran?.alasan ?? null };
+
     // Nomor yang sudah dihitung dalam 24 jam tidak memakai anggaran lagi.
     if (this.kirim.some((c) => c.nomor === nomor && now - c.pada < MS.DAY)) {
-      return { allowed: true, retryInMs: 0, metrics: { sudahDihitung: true, hari, jam } };
+      return { allowed: true, retryInMs: 0, kategori, metrics: { ...dasar, sudahDihitung: true, hari, jam } };
     }
 
     const terpakai = this.kirim.filter((c) => now - c.pada < MS.DAY && !this.berkredit(c));
     const terpakaiJam = terpakai.filter((c) => now - c.pada < MS.HOUR);
-    const metrics = { hari, jam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor };
 
+    // Penghentian total berlaku untuk SEMUA kontak baru, bertanda atau tidak.
     if (hari === 0) {
       let reason = 'Kontak baru belum diizinkan';
       let retryInMs = MS.HOUR;
@@ -186,27 +287,41 @@ export class KontakBaruGuard {
         reason = 'Kontak baru belum diizinkan: nomor masih awal masa warm-up';
         retryInMs = ctx.msKeHariBerikut;
       }
-      return { allowed: false, reason, retryInMs, metrics };
+      return { allowed: false, reason, retryInMs, kategori, metrics: { ...dasar, hari, jam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor } };
     }
-    if (terpakai.length >= hari) {
+
+    // Mode batas umum: batch bertanda tidak dibatasi anggaran kontak baru.
+    if (longgar && mode === 'batasUmum') {
+      return { allowed: true, retryInMs: 0, kategori, metrics: { ...dasar, hari: null, jam: null, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor } };
+    }
+
+    const kali = longgar ? KALI_DITANDAI : 1;
+    const batasHari = hari * kali;
+    const batasJam = jam * kali;
+    const metrics = { ...dasar, kali, hari: batasHari, jam: batasJam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor };
+    const label = longgar ? 'Kuota kontak bertanda' : 'Kuota kontak baru';
+
+    if (terpakai.length >= batasHari) {
       const tertua = Math.min(...terpakai.map((c) => c.pada));
       return {
         allowed: false,
-        reason: `Kuota kontak baru harian habis (${terpakai.length}/${hari})`,
+        reason: `${label} harian habis (${terpakai.length}/${batasHari})`,
         retryInMs: tertua + MS.DAY - now,
+        kategori,
         metrics,
       };
     }
-    if (terpakaiJam.length >= jam) {
+    if (terpakaiJam.length >= batasJam) {
       const tertua = Math.min(...terpakaiJam.map((c) => c.pada));
       return {
         allowed: false,
-        reason: `Kuota kontak baru per jam habis (${terpakaiJam.length}/${jam})`,
+        reason: `${label} per jam habis (${terpakaiJam.length}/${batasJam})`,
         retryInMs: tertua + MS.HOUR - now,
+        kategori,
         metrics,
       };
     }
-    return { allowed: true, retryInMs: 0, metrics };
+    return { allowed: true, retryInMs: 0, kategori, metrics };
   }
 
   getStats(ctx: KonteksKontakBaru) {
@@ -222,6 +337,8 @@ export class KontakBaruGuard {
       terpakaiJam: terpakai.filter((c) => now - c.pada < MS.HOUR).length,
       faktor,
       kontakDikenal: this.dikenal.size,
+      kontakDikenalToken: [...this.dikenalToken.values()].filter((t) => t > now).length,
+      kelonggaran: this.statusKelonggaran(faktor, now),
       kenaikanBlokir24Jam: blokir.length ? blokir[blokir.length - 1].jumlah - Math.min(...blokir.map((r) => r.jumlah)) : 0,
       blokirStopSampai: this.blokirStopSampai && this.blokirStopSampai > now ? this.blokirStopSampai : null,
       sanksi7Hari: {
@@ -251,6 +368,7 @@ export class KontakBaruGuard {
       riwayatBlokir: this.riwayatBlokir,
       blokirStopSampai: this.blokirStopSampai,
       sanksi: this.sanksi,
+      kelonggaranDicabutSampai: this.kelonggaranDicabutSampai,
     };
   }
 
@@ -260,6 +378,7 @@ export class KontakBaruGuard {
     if (Array.isArray(state.riwayatBlokir)) this.riwayatBlokir = state.riwayatBlokir;
     this.blokirStopSampai = typeof state.blokirStopSampai === 'number' ? state.blokirStopSampai : null;
     if (Array.isArray(state.sanksi)) this.sanksi = state.sanksi;
+    this.kelonggaranDicabutSampai = typeof state.kelonggaranDicabutSampai === 'number' ? state.kelonggaranDicabutSampai : null;
     this.bersihkan(Date.now());
   }
 

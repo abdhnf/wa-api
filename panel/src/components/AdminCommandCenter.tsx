@@ -203,23 +203,25 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
   return (
     <div className="space-y-5 sm:space-y-6">
       {/* Judul */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-lg sm:text-xl font-bold text-ink flex items-center gap-2">
-            <Layers className="text-pine shrink-0" size={20} />
-            Command Center
-          </h2>
-          <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">
-            Antrean pesan dari semua sesi dan kendali batch (jeda, lanjutkan, batalkan).
-          </p>
+      <div className="bg-surface border border-line rounded-md p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-md bg-pine-wash text-pine border border-pine-line/60 flex items-center justify-center shrink-0">
+            <Layers className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-ink">Command Center</h2>
+            <p className="text-xs text-ink-muted">
+              Antrean pesan dari semua sesi dan kendali batch (jeda, lanjutkan, batalkan).
+            </p>
+          </div>
         </div>
         <div className="grid grid-cols-2 sm:flex gap-2">
           <button
             type="button"
             onClick={() => setAutoRefresh(!autoRefresh)}
             aria-pressed={autoRefresh}
-            className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap transition cursor-pointer ${
-              autoRefresh ? 'bg-pine-wash text-pine border-pine-line/60' : 'bg-surface border-line text-ink-muted hover:text-ink'
+            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold border whitespace-nowrap transition cursor-pointer ${
+              autoRefresh ? 'bg-pine-wash text-pine border-pine-line/60' : 'bg-surface-sunken border-line text-ink-muted hover:text-ink'
             }`}
           >
             <span className={`w-2 h-2 rounded-full ${autoRefresh ? 'bg-pine animate-pulse' : 'bg-line-strong'}`} aria-hidden />
@@ -229,9 +231,9 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({ sessions
             type="button"
             onClick={() => { fetchGlobalQueue(); fetchStats(); }}
             disabled={loading}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border border-line-strong text-ink-soft hover:bg-surface-alt whitespace-nowrap transition disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold border border-line text-ink-soft bg-surface-sunken hover:bg-surface-alt whitespace-nowrap transition disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             Muat ulang
           </button>
         </div>
