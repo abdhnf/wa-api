@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot, Plus, Trash2, RefreshCw, Loader2, Play, Power, MessageSquare,
-  ChevronDown, ChevronRight, ShieldOff, Send, Pencil, ArrowLeft, User, Search,
+  ShieldOff, Send, Pencil, ArrowLeft, Search,
 } from 'lucide-react';
 import {
   apiGetChatbotFlows, apiCreateChatbotFlow, apiUpdateChatbotFlow, apiDeleteChatbotFlow,

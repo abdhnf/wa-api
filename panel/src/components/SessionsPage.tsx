@@ -1,14 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
- Smartphone, Plus, QrCode, Power, RefreshCw, Trash2, BarChart2, 
- ShieldCheck, ShieldAlert, Cpu, HardDrive, Wifi, Clock, ArrowUpRight, Loader2, Pencil, Check, X, AlertTriangle
+ Smartphone, Plus, QrCode, RefreshCw, Trash2, 
+ Loader2, Pencil, Check, X, AlertTriangle
 } from 'lucide-react';
 import { type Session, EMPTY_SESSIONS } from '../dummyData';
 import { 
  apiGetSessions, 
  apiCreateSession, 
  apiGetSessionQr, 
- apiLogoutSession, 
  apiReconnectSession, 
  apiDeleteSession, 
  apiGetSession, 
@@ -210,7 +209,9 @@ export const SessionsPage: React.FC = () => {
    let cancelled = false;
    apiGetAntiBan(selectedSession.id)
      .then((res: any) => {
-       if (!cancelled) setSelectedHealth(res?.health ?? null);
+       // Response: { sessionId, antiBan: { ..., health } }. Dulu dibaca dari
+       // `res.health` sehingga panel selalu menampilkan "belum tersedia".
+       if (!cancelled) setSelectedHealth(res?.antiBan?.health ?? null);
      })
      .catch(() => {
        if (!cancelled) setSelectedHealth(null);
@@ -431,7 +432,7 @@ export const SessionsPage: React.FC = () => {
  <div className="bg-surface border border-line rounded-md p-12 text-center">
  <Smartphone className="mx-auto text-ink-faint mb-3" size={36} />
  <p className="text-sm font-semibold text-ink-soft">Belum ada sesi WhatsApp terdaftar</p>
- <p className="text-xs text-ink-faint mt-1">Klik"Buat Sesi Baru" untuk menautkan nomor pertama.</p>
+ <p className="text-xs text-ink-faint mt-1">Klik "Buat Sesi Baru" untuk menautkan nomor pertama.</p>
  </div>
  ) : (
  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

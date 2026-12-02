@@ -82,22 +82,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLoginSuccess, onLupaPasswo
  }
  if (tokenResponse?.access_token) {
  try {
- // Fetch profil user dari Google UserInfo API
- const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
- headers: {
- Authorization: `Bearer ${tokenResponse.access_token}`,
- },
- });
- if (!userInfoRes.ok) throw new Error('Gagal mengambil profil akun Google.');
- const profile = await userInfoRes.json();
-
- // Kirim data profil ke backend Fastify
- const res = await apiLoginGoogle({
- email: profile.email,
- name: profile.name || profile.given_name || 'Google User',
- googleId: profile.sub,
- avatarUrl: profile.picture,
- });
+ // Token akses dikirim apa adanya: backend yang memverifikasinya ke
+ // Google dan mengambil profilnya. Profil yang dibaca browser tidak
+ // dikirim karena backend tidak bisa mempercayainya.
+ const res = await apiLoginGoogle({ accessToken: tokenResponse.access_token });
 
  if (res?.user) {
  teruskanLogin(res);

@@ -21,12 +21,21 @@ import { ApiKeyModal } from './components/ApiKeyModal';
 import { BlastAccessModal } from './components/BlastAccessModal';
 import { ThemeToggle } from './components/ThemeToggle';
 import { Toast, type ToastMessage } from './components/Toast';
-import { getStoredAuth, getStoredUser, clearAuth, apiGetMyProfile, apiGetUsers, apiRotateApiKey } from './api';
-import { type User, EMPTY_USERS } from './dummyData';
-
-const emptyForm = { name: '', email: '', password: '', role: 'user', quotaPerDay: 100, status: 'active', assignedSessionId: '' };
+import { getStoredAuth, getStoredUser, clearAuth, apiGetMyProfile } from './api';
 
 type TabId = 'monitor' | 'playground' | 'sessions' | 'logs' | 'chatbot' | 'webhooks' | 'users' | 'docs' | 'settings';
+
+const SEMUA_TAB: TabId[] = ['monitor', 'playground', 'sessions', 'logs', 'chatbot', 'webhooks', 'users', 'docs', 'settings'];
+const KUNCI_TAB = 'wa_active_tab';
+
+/** Halaman terakhir yang dibuka, supaya refresh tidak selalu kembali ke Playground. */
+function bacaTabTersimpan(): TabId {
+  try {
+    const t = localStorage.getItem(KUNCI_TAB) as TabId | null;
+    if (t && SEMUA_TAB.includes(t)) return t;
+  } catch {}
+  return 'playground';
+}
 
 // Sidebar needs no separate short labels: every label fits the 224px rail.
 const coreNavItems: { id: TabId; label: string; icon: React.ElementType }[] = [
@@ -64,7 +73,13 @@ function bacaRute(): { halaman: 'utama' | 'lupa-password' | 'reset-password' | '
 
 export const App: React.FC = () => {
   const [auth, setAuth] = useState(getStoredAuth());
-  const [activeTab, setActiveTab] = useState<TabId>('playground');
+  const [activeTab, setActiveTabState] = useState<TabId>(bacaTabTersimpan);
+  const setActiveTab = useCallback((tab: TabId) => {
+    setActiveTabState(tab);
+    try {
+      localStorage.setItem(KUNCI_TAB, tab);
+    } catch {}
+  }, []);
 
   // Rute halaman reset password.
   //
@@ -88,7 +103,6 @@ export const App: React.FC = () => {
     setRute({ halaman, token: '' });
   };
 
-  const [users, setUsers] = useState<User[]>(EMPTY_USERS);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
@@ -109,7 +123,9 @@ export const App: React.FC = () => {
   };
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
   const [blastModalOpen, setBlastModalOpen] = useState(false);
-  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
+  // Terbuka sejak awal bila halaman yang dipulihkan adalah halaman admin,
+  // supaya item yang aktif terlihat di sidebar.
+  const [adminMenuOpen, setAdminMenuOpen] = useState(() => adminNavItems.some((a) => a.id === bacaTabTersimpan()));
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const adminMenuRef = useRef<HTMLDivElement>(null);
 
@@ -171,38 +187,13 @@ export const App: React.FC = () => {
    */
   const notify = showToast;
 
-  const fetchUsers = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const realUsers: any[] = await apiGetUsers();
-      if (Array.isArray(realUsers)) {
-        setUsers(realUsers.map((u: any) => ({
-          id: u.id,
-          name: u.name,
-          email: u.email,
-          apiKey: u.apiKey || 'wa_key_hidden',
-          quotaPerDay: u.quotaPerDay || 100,
-          usedToday: u.usedToday || 0,
-          status: u.status || 'active',
-          role: u.role || 'user',
-          assignedSessionId: u.assignedSessionId || null,
-        })));
-      }
-    } catch { /* backend offline */ }
-  }, [isAdmin]);
-
-  useEffect(() => {
-    fetchUsers();
-    const iv = setInterval(fetchUsers, 10000);
-    return () => clearInterval(iv);
-  }, [fetchUsers]);
 
   // User non-admin tidak boleh berada di tab Users atau Settings.
   useEffect(() => {
     if (!isAdmin && (activeTab === 'users' || activeTab === 'settings')) {
       setActiveTab('playground');
     }
-  }, [isAdmin, activeTab]);
+  }, [isAdmin, activeTab, setActiveTab]);
 
   const handleSwitchTab = (tab: TabId) => {
     setAdminMenuOpen(false);
@@ -501,7 +492,7 @@ export const App: React.FC = () => {
         </aside>
 
         <main key={activeTab} className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-4 lg:py-6 pb-24 lg:pb-6 wa-page-transition">
-          {activeTab === 'playground' && <Playground />}
+          {activeTab === 'playground' && <Playground onBukaSesi={() => handleSwitchTab('sessions')} />}
           {activeTab === 'monitor' && <RealtimeMonitor isAdmin={isAdmin} />}
           {activeTab === 'sessions' && <SessionsPage />}
           {activeTab === 'logs' && <ApiLogsPage isAdmin={isAdmin} showToast={notify} />}
@@ -566,7 +557,8 @@ export const App: React.FC = () => {
             onClick={() => setDrawerOpen(true)}
             aria-expanded={drawerOpen}
             aria-controls="wa-mobile-drawer"
-            className={activeTab === 'docs' || activeTab === 'settings' || activeTab === 'users' ? 'text-pine-deep' : undefined}
+            // Tab yang tidak punya tombol sendiri di bar bawah ditandai lewat tombol Menu.
+            className={!coreNavItems.slice(0, 4).some((i) => i.id === activeTab) ? 'text-pine-deep' : undefined}
           >
             <Menu className="w-5 h-5" />
             <span>Menu</span>

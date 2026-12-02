@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Smartphone, Lock, Check, Copy, AlertCircle, RefreshCw, KeyRound, ExternalLink, ShieldCheck, Sparkles, RotateCcw, CheckCircle2 } from 'lucide-react';
 import { apiSetBlastPin, apiGetBlastLaunchUrl, apiRegenerateBlastLaunchUrl, apiGetSettings } from '../api';
+import { ConfirmDialog } from './ui/Modal';
+import { salinTeks } from '../lib/salin';
 
 interface BlastAccessModalProps {
   isOpen?: boolean;
@@ -39,6 +41,11 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [regenerateSuccess, setRegenerateSuccess] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  /** Form PIN dibuka untuk MENGGANTI PIN yang sudah ada (bukan memasang pertama kali). */
+  const [gantiPin, setGantiPin] = useState(false);
+  const [konfirmasiRegenerate, setKonfirmasiRegenerate] = useState(false);
+  const isAdmin = user?.role === 'admin';
+  const formPinTampil = !hasPin || gantiPin;
 
   useEffect(() => {
     if (isOpen && (userHasPin !== undefined || user?.hasBlastPin !== undefined)) {
@@ -47,11 +54,25 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
     // Bersihkan pesan lama saat modal dibuka/ditutup supaya konfirmasi dari
     // sesi sebelumnya tidak ikut tampil lagi.
     if (!isOpen) {
+      setGantiPin(false);
+      setPin('');
+      setConfirmPin('');
       setPinSuccess(null);
       setPinError(null);
       setRegenerateSuccess(null);
     }
   }, [isOpen, userHasPin, user?.hasBlastPin]);
+
+  // Escape menutup modal, kecuali saat dialog konfirmasi di atasnya terbuka
+  // (dialog itu menangani Escape-nya sendiri).
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !konfirmasiRegenerate) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [isOpen, konfirmasiRegenerate, onClose]);
 
   useEffect(() => {
     if (isOpen && hasPin) {
@@ -68,7 +89,9 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
    * disusun backend dari pengaturan yang sama).
    */
   useEffect(() => {
-    if (!isOpen) return;
+    // `/settings` khusus admin; untuk pengguna lain host diambil dari launchUrl.
+    // Dulu dipanggil untuk semua orang dan selalu berakhir 403.
+    if (!isOpen || !isAdmin) return;
     let cancelled = false;
     (async () => {
       try {
@@ -82,7 +105,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
       }
     })();
     return () => { cancelled = true; };
-  }, [isOpen]);
+  }, [isOpen, isAdmin]);
 
   // launchUrl adalah sumber paling akurat (backend menyusunnya dari pengaturan
   // yang sama), jadi ia menimpa nilai dari /settings bila berbeda.
@@ -116,7 +139,8 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
       const res = await apiSetBlastPin(pin);
       if (res && res.success) {
         setHasPin(true);
-        setPinSuccess('PIN keamanan Blast berhasil disimpan!');
+        setPinSuccess(gantiPin ? 'PIN baru berhasil disimpan. Gunakan PIN ini saat membuka dashboard.' : 'PIN keamanan Blast berhasil disimpan!');
+        setGantiPin(false);
         setPin('');
         setConfirmPin('');
         if (onUserUpdated) onUserUpdated();
@@ -149,9 +173,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
   };
 
   const handleRegenerateLink = async () => {
-    if (!window.confirm('Apakah Anda yakin ingin membuat ulang link akses? Link akses yang lama tidak akan bisa digunakan lagi.')) {
-      return;
-    }
+    setKonfirmasiRegenerate(false);
     setIsRegenerating(true);
     setLaunchError(null);
     setRegenerateSuccess(null);
@@ -171,9 +193,9 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
     }
   };
 
-  const handleCopyLink = () => {
+  const handleCopyLink = async () => {
     if (!launchUrl) return;
-    navigator.clipboard.writeText(launchUrl);
+    if (!(await salinTeks(launchUrl))) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -189,7 +211,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
       />
 
       {/* Modal Content */}
-      <div className="relative w-full max-w-lg bg-surface border border-line rounded-md p-5 sm:p-6 space-y-5 z-10 animate-in zoom-in-95 duration-150">
+      <div role="dialog" aria-modal="true" aria-labelledby="blast-modal-judul" className="relative w-full max-w-lg max-h-[calc(100dvh-1.5rem)] overflow-y-auto bg-surface border border-line rounded-md p-5 sm:p-6 space-y-5 z-10 animate-in zoom-in-95 duration-150">
         
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-line">
@@ -198,7 +220,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
               <Smartphone className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-ink">Akses WhatsApp Blast Dashboard</h3>
+              <h3 id="blast-modal-judul" className="text-base font-bold text-ink">Akses WhatsApp Blast Dashboard</h3>
               <p className="text-xs text-ink-muted">
                 Link akses terpadu berlaku seterusnya &amp; diproteksi PIN
               </p>
@@ -206,6 +228,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
           </div>
           <button
             onClick={onClose}
+            aria-label="Tutup"
             className="p-1.5 text-ink-muted hover:text-ink rounded-md hover:bg-surface-alt transition cursor-pointer"
           >
             ✕
@@ -213,14 +236,16 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
         </div>
 
         {/* Section 1: Cek Status PIN Keamanan */}
-        {!hasPin ? (
+        {formPinTampil ? (
           <div className="bg-honey-wash/30 border border-honey-line/40 rounded-md p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <AlertCircle className="w-5 h-5 text-honey shrink-0 mt-0.5" />
               <div>
-                <h4 className="text-xs font-bold text-honey-deep">Belum Mengatur PIN Keamanan</h4>
+                <h4 className="text-xs font-bold text-honey-deep">{gantiPin ? 'Ganti PIN Keamanan' : 'Belum Mengatur PIN Keamanan'}</h4>
                 <p className="text-[11px] text-honey-deep/80 mt-0.5">
-                  Demi keamanan pengiriman pesan blast, Anda wajib membuat 6-digit PIN terlebih dahulu sebelum mendapatkan link akses dashboard.
+                  {gantiPin
+                    ? 'PIN baru langsung berlaku. Link akses tetap sama; browser yang sudah masuk tidak perlu memasukkan PIN lagi.'
+                    : 'Buat PIN 6 angka terlebih dahulu. PIN ini diminta setiap kali link dibuka di browser baru.'}
                 </p>
               </div>
             </div>
@@ -236,7 +261,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
                     maxLength={6}
                     inputMode="numeric"
                     pattern="[0-9]*"
-                    placeholder="Contoh: 123456"
+                    placeholder="6 angka"
                     value={pin}
                     onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
                     className="w-full bg-surface-sunken border border-line rounded-md px-3 py-2 text-center text-sm font-mono text-ink tracking-widest focus:outline-hidden focus:border-sea-line"
@@ -268,14 +293,25 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
                 </p>
               )}
 
+              <div className="flex gap-2">
+              {gantiPin && (
+                <button
+                  type="button"
+                  onClick={() => { setGantiPin(false); setPin(''); setConfirmPin(''); setPinError(null); }}
+                  className="px-4 py-2.5 bg-surface border border-line hover:bg-surface-alt text-ink rounded-md text-xs font-semibold transition cursor-pointer"
+                >
+                  Batal
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={isSavingPin || pin.length !== 6 || confirmPin.length !== 6}
-                className="w-full py-2.5 bg-sea hover:bg-sea-soft disabled:opacity-50 text-surface font-semibold rounded-md text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                className="flex-1 py-2.5 bg-sea hover:bg-sea-soft disabled:opacity-50 text-surface font-semibold rounded-md text-xs transition flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Lock className="w-4 h-4" />
-                <span>{isSavingPin ? 'Menyimpan PIN...' : 'Simpan PIN & Ambil Link Akses'}</span>
+                <span>{isSavingPin ? 'Menyimpan PIN...' : gantiPin ? 'Simpan PIN Baru' : 'Simpan PIN & Ambil Link Akses'}</span>
               </button>
+              </div>
             </form>
           </div>
         ) : (
@@ -288,7 +324,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
               </div>
             </div>
             <button
-              onClick={() => setHasPin(false)}
+              onClick={() => { setGantiPin(true); setPinSuccess(null); setPinError(null); }}
               className="text-[11px] text-ink-muted hover:text-ink px-2.5 py-1 rounded-md hover:bg-surface-alt transition cursor-pointer"
             >
               Ganti PIN
@@ -307,7 +343,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
         )}
 
         {/* Section 2: Link Akses Unik (Persistent Launch Link) */}
-        {hasPin && (
+        {hasPin && !gantiPin && (
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs">
               <span className="text-ink font-medium flex items-center gap-1.5">
@@ -329,7 +365,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
                 <span>{launchError}</span>
                 <button
                   onClick={loadLaunchLink}
-                  className="px-2.5 py-1 bg-clay-wash hover:bg-clay text-surface rounded-md text-[11px] cursor-pointer"
+                  className="px-2.5 py-1 bg-clay text-surface hover:opacity-90 rounded-md text-[11px] font-semibold cursor-pointer shrink-0 ml-2"
                 >
                   Coba Lagi
                 </button>
@@ -377,7 +413,7 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
                   {/* Tombol Generate Ulang */}
                   <button
                     type="button"
-                    onClick={handleRegenerateLink}
+                    onClick={() => setKonfirmasiRegenerate(true)}
                     disabled={isRegenerating}
                     title="Generate ulang jika link bocor atau ingin membatalkan akses lama"
                     className="px-3 py-2.5 bg-surface-alt hover:bg-surface-alt text-ink text-xs font-medium rounded-md border border-line transition flex items-center gap-1.5 cursor-pointer shrink-0"
@@ -390,21 +426,22 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
             ) : null}
 
             <p className="text-[11px] text-ink-muted leading-relaxed">
-              💡 <strong>Cara Kerja:</strong> Simpan atau bookmark link di atas. Link ini berlaku seterusnya dan dapat dibuka kapan saja. Saat dibuka pertama kali di browser baru, masukkan 6-digit PIN untuk otentikasi. Jika link dirasa bocor, cukup klik <strong>Generate Ulang</strong> untuk membatalkan akses sebelumnya.
+              <strong>Cara kerja:</strong> simpan atau bookmark link di atas; link berlaku sampai Anda membuat ulang. Saat dibuka di browser baru, dashboard meminta PIN 6 angka. Jika link bocor, klik <strong>Generate Ulang</strong> agar link lama tidak bisa dipakai lagi. Browser yang sudah terlanjur masuk tetap masuk sampai keluar dari dashboard; untuk memutus akses itu juga, rotasi API key Anda di menu <strong>API Key</strong>.
             </p>
           </div>
         )}
 
         {/* Footer */}
         <div className="pt-2 border-t border-line flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs text-ink-muted">
-            <KeyRound className="w-3.5 h-3.5 text-sea" />
-            <span>
-              Host:{' '}
-              <code className="text-ink font-mono">
-                {blastHost ?? 'memuat...'}
-              </code>
-            </span>
+          <div className="flex items-center gap-1.5 text-xs text-ink-muted min-w-0">
+            {blastHost && (
+              <>
+                <KeyRound className="w-3.5 h-3.5 text-sea shrink-0" />
+                <span className="truncate">
+                  Host: <code className="text-ink font-mono">{blastHost}</code>
+                </span>
+              </>
+            )}
           </div>
           
           <button
@@ -416,6 +453,16 @@ export const BlastAccessModal: React.FC<BlastAccessModalProps> = ({
         </div>
 
       </div>
+
+      <ConfirmDialog
+        open={konfirmasiRegenerate}
+        title="Buat ulang link akses?"
+        message="Link yang lama langsung tidak berlaku. Siapa pun yang memakai link lama harus menerima link baru dari Anda."
+        confirmLabel="Ya, buat ulang"
+        variant="warning"
+        onConfirm={handleRegenerateLink}
+        onCancel={() => setKonfirmasiRegenerate(false)}
+      />
     </div>
   );
 };

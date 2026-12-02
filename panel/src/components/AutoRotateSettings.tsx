@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { RefreshCw, Shield, Zap, CheckCircle2, Loader2, ArrowRightLeft, Users, ShieldAlert, Check } from 'lucide-react';
+import { Shield, Zap, CheckCircle2, Loader2, ArrowRightLeft, Users, ShieldAlert, Check } from 'lucide-react';
 import { apiGetAutoRotateSettings, apiUpdateAutoRotateSettings, apiGetAutoRotateStatus } from '../api';
 
 interface AutoRotateSettingsProps {

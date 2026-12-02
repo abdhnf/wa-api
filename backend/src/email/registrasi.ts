@@ -7,13 +7,19 @@ export interface DataEmailRegistrasi {
   namaPenerima?: string;
   email: string;
   metode: 'manual' | 'google';
-  kuotaPerHari: number;
-  kuotaPerMinggu: number;
+  /** Batas kuota yang ditegakkan (users.quota_limit) dan periodenya. */
+  kuotaBatas: number;
+  kuotaPeriode: 'daily' | 'weekly' | 'monthly' | string;
   /** Tautan ke panel. Untuk pendaftar Google diarahkan ke onboarding. */
   tautanPanel: string;
   /** True kalau nomor WA belum ada dan perlu dilengkapi. */
   butuhNomorWa: boolean;
   brand?: string;
+}
+
+/** "hari" / "minggu" / "bulan" untuk periode kuota. */
+function satuanPeriode(p: string): string {
+  return p === 'daily' ? 'hari' : p === 'monthly' ? 'bulan' : 'minggu';
 }
 
 /** Angka dengan pemisah ribuan gaya Indonesia: 700000 -> "700.000". */
@@ -47,7 +53,7 @@ export function templateRegistrasiBerhasil(data: DataEmailRegistrasi): string {
 </head>
 <body style="margin:0;padding:0;background-color:${WARNA.shell};">
 <div style="display:none;font-size:1px;color:${WARNA.shell};line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;">
-Akun ${brand} Anda berhasil dibuat. Kuota ${ribuan(data.kuotaPerMinggu)} pesan per minggu.
+Akun ${brand} Anda berhasil dibuat. Kuota ${ribuan(data.kuotaBatas)} pesan per ${satuanPeriode(data.kuotaPeriode)}.
 </div>
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:${WARNA.shell};">
@@ -121,23 +127,12 @@ Akun ${brand} Anda berhasil dibuat. Kuota ${ribuan(data.kuotaPerMinggu)} pesan p
             <td style="padding-bottom:24px;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                 <tr>
-                  <td width="50%" valign="top" style="padding-right:6px;">
+                  <td valign="top">
                     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                       <tr>
                         <td style="background-color:${WARNA.surfaceSunken};border:1px solid ${WARNA.line};border-radius:6px;padding:14px;text-align:center;">
-                          <div style="font-family:${FONT};font-size:11px;color:${WARNA.inkMuted};padding-bottom:6px;">Per Hari</div>
-                          <div style="font-family:${FONT};font-size:22px;font-weight:bold;color:${WARNA.pine};">${ribuan(data.kuotaPerHari)}</div>
-                          <div style="font-family:${FONT};font-size:11px;color:${WARNA.inkFaint};padding-top:4px;">pesan</div>
-                        </td>
-                      </tr>
-                    </table>
-                  </td>
-                  <td width="50%" valign="top" style="padding-left:6px;">
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-                      <tr>
-                        <td style="background-color:${WARNA.surfaceSunken};border:1px solid ${WARNA.line};border-radius:6px;padding:14px;text-align:center;">
-                          <div style="font-family:${FONT};font-size:11px;color:${WARNA.inkMuted};padding-bottom:6px;">Per Minggu</div>
-                          <div style="font-family:${FONT};font-size:22px;font-weight:bold;color:${WARNA.pine};">${ribuan(data.kuotaPerMinggu)}</div>
+                          <div style="font-family:${FONT};font-size:11px;color:${WARNA.inkMuted};padding-bottom:6px;">Kuota per ${satuanPeriode(data.kuotaPeriode)}</div>
+                          <div style="font-family:${FONT};font-size:22px;font-weight:bold;color:${WARNA.pine};">${ribuan(data.kuotaBatas)}</div>
                           <div style="font-family:${FONT};font-size:11px;color:${WARNA.inkFaint};padding-top:4px;">pesan</div>
                         </td>
                       </tr>
@@ -227,8 +222,7 @@ export function templateRegistrasiBerhasilTeks(data: DataEmailRegistrasi): strin
     `Email akun      : ${data.email}`,
     '',
     'KUOTA PESAN ANDA',
-    `  Per hari   : ${ribuan(data.kuotaPerHari)} pesan`,
-    `  Per minggu : ${ribuan(data.kuotaPerMinggu)} pesan`,
+    `  Per ${satuanPeriode(data.kuotaPeriode).padEnd(6)}: ${ribuan(data.kuotaBatas)} pesan`,
     '',
     data.butuhNomorWa
       ? 'Satu langkah lagi. Isi nomor WhatsApp Anda supaya akun siap dipakai mengirim pesan.'

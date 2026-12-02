@@ -2,6 +2,17 @@ import React, { useState, useEffect } from 'react';
 import { Settings, Shield, KeyRound, UserPlus, CheckCircle2, AlertCircle, Loader2, HelpCircle, Copy, Check, Mail } from 'lucide-react';
 import { apiGetSettings, apiUpdateSettings } from '../api';
 import { MailSettingsCard } from './MailSettingsCard';
+import { salinTeks } from '../lib/salin';
+
+/** Urutan kunci tetap, supaya perbandingan JSON perubahan tidak salah. */
+function nilaiForm(v: {
+  googleAuthEnabled: boolean; googleClientId: string; googleClientSecret: string; registrationEnabled: boolean;
+  turnstileEnabled: boolean; turnstileSiteKey: string; turnstileSecretKey: string; googleAllowedDomains: string;
+  blastDashboardUrl: string; panelBaseUrl: string;
+}) {
+  return [v.googleAuthEnabled, v.googleClientId, v.googleClientSecret, v.registrationEnabled, v.turnstileEnabled,
+    v.turnstileSiteKey, v.turnstileSecretKey, v.googleAllowedDomains, v.blastDashboardUrl, v.panelBaseUrl];
+}
 
 export const SettingsPage: React.FC = () => {
  const [loading, setLoading] = useState(true);
@@ -20,9 +31,15 @@ export const SettingsPage: React.FC = () => {
  const [blastDashboardUrl, setBlastDashboardUrl] = useState('http://localhost:8085');
  const [panelBaseUrl, setPanelBaseUrl] = useState('');
  const [copiedVal, setCopiedVal] = useState<string | null>(null);
+ /**
+  * Nilai terakhir yang tersimpan di server (JSON), untuk mendeteksi perubahan
+  * yang belum disimpan. Halaman ini panjang dan tombol simpan ada di atas;
+  * tanpa penanda, perubahan di kartu bawah mudah ditinggal tanpa tersimpan.
+  */
+ const [tersimpan, setTersimpan] = useState('');
 
- const copyToClipboard = (text: string, id: string) => {
- navigator.clipboard.writeText(text);
+ const copyToClipboard = async (text: string, id: string) => {
+ if (!(await salinTeks(text))) return;
  setCopiedVal(id);
  setTimeout(() => setCopiedVal(null), 2000);
  };
@@ -53,6 +70,18 @@ export const SettingsPage: React.FC = () => {
  setBlastDashboardUrl(res.settings.blastDashboardUrl);
  }
  setPanelBaseUrl(res.settings.panelBaseUrl || '');
+ setTersimpan(JSON.stringify(nilaiForm({
+   googleAuthEnabled: Boolean(res.settings.googleAuthEnabled),
+   googleClientId: res.settings.googleClientId || '',
+   googleClientSecret: res.settings.googleClientSecret || '',
+   registrationEnabled: Boolean(res.settings.registrationEnabled),
+   turnstileEnabled: Boolean(res.settings.turnstileEnabled),
+   turnstileSiteKey: res.settings.turnstileSiteKey || '',
+   turnstileSecretKey: res.settings.turnstileSecretKey || '',
+   googleAllowedDomains: res.settings.googleAllowedDomains || '',
+   blastDashboardUrl: res.settings.blastDashboardUrl || blastDashboardUrl,
+   panelBaseUrl: res.settings.panelBaseUrl || '',
+ })));
  }
  } catch (err: any) {
  showToast(err?.message || 'Gagal memuat pengaturan', 'error');
@@ -96,6 +125,10 @@ export const SettingsPage: React.FC = () => {
  }
 
  const originUrl = window.location.origin;
+ const berubah = tersimpan !== '' && JSON.stringify(nilaiForm({
+   googleAuthEnabled, googleClientId, googleClientSecret, registrationEnabled, turnstileEnabled,
+   turnstileSiteKey, turnstileSecretKey, googleAllowedDomains, blastDashboardUrl, panelBaseUrl,
+ })) !== tersimpan;
 
  return (
  <div className='max-w-4xl mx-auto space-y-6 animate-in fade-in duration-200'>
@@ -112,10 +145,10 @@ export const SettingsPage: React.FC = () => {
  Pengaturan Sistem & Autentikasi
  </h2>
  <p className='text-xs text-ink-muted mt-1'>
- Kelola autentikasi Google OAuth dan izin registrasi akun publik.
+ Kelola pendaftaran, login Google, CAPTCHA, dan alamat tautan. Email punya tombol simpan sendiri di kartunya.
  </p>
  </div>
- <button onClick={handleSave} disabled={saving} className='flex items-center justify-center gap-2 px-5 py-2.5 bg-pine hover:bg-pine-soft disabled:opacity-50 text-surface text-xs font-semibold rounded-md transition-all cursor-pointer'>
+ <button onClick={handleSave} disabled={saving || !berubah} title={berubah ? undefined : 'Belum ada perubahan'} className='flex items-center justify-center gap-2 px-5 py-2.5 bg-pine hover:bg-pine-soft disabled:opacity-50 text-surface text-xs font-semibold rounded-md transition-all cursor-pointer'>
  {saving ? <Loader2 className='w-4 h-4 animate-spin' /> : <CheckCircle2 className='w-4 h-4' />}
  Simpan Pengaturan
  </button>
@@ -221,37 +254,10 @@ export const SettingsPage: React.FC = () => {
 
  {/* 2. Authorized redirect URIs */}
  <div className='space-y-1.5 pt-1'>
- <div className='text-ink-soft font-medium text-[11px]'>
- 2. Authorized redirect URIs (Masukkan kedua URI ini):
- </div>
-
- <div className='space-y-1.5'>
- <div className='flex items-center justify-between font-mono text-[11px] bg-surface border border-line rounded-lg px-3 py-2'>
- <span className='text-ink select-all break-all'>{originUrl}</span>
- <button
- type='button'
- onClick={() => copyToClipboard(originUrl, 'redirect1')}
- className='flex items-center gap-1 text-pine hover:text-pine-deep cursor-pointer text-[10px] font-medium shrink-0 ml-2'
- >
- {copiedVal === 'redirect1' ? <Check size={12} /> : <Copy size={12} />}
- <span>{copiedVal === 'redirect1' ? 'Tersalin' : 'Salin'}</span>
- </button>
- </div>
-
- <div className='flex items-center justify-between font-mono text-[11px] bg-surface border border-line rounded-lg px-3 py-2'>
- <span className='text-ink select-all break-all'>{`${originUrl}/api/v1/auth/google/callback`}</span>
- <button
- type='button'
- onClick={() => copyToClipboard(`${originUrl}/api/v1/auth/google/callback`, 'redirect2')}
- className='flex items-center gap-1 text-pine hover:text-pine-deep cursor-pointer text-[10px] font-medium shrink-0 ml-2'
- >
- {copiedVal === 'redirect2' ? <Check size={12} /> : <Copy size={12} />}
- <span>{copiedVal === 'redirect2' ? 'Tersalin' : 'Salin'}</span>
- </button>
- </div>
- </div>
- <p className='text-[10px] text-ink-faint'>
- Tip: Google Identity Services (GIS popup) membutuhkan origin URL di atas. URI callback backend disediakan sebagai pelengkap standar OAuth2.
+ <p className='text-[11px] text-ink-muted leading-relaxed'>
+ 2. <span className='font-medium text-ink-soft'>Authorized redirect URIs</span> tidak perlu diisi: login memakai popup
+ Google Identity Services, dan token yang diterima diverifikasi ulang oleh backend ke Google
+ (tanda tangan, Client ID, dan email terverifikasi).
  </p>
  </div>
  </div>
@@ -383,9 +389,26 @@ export const SettingsPage: React.FC = () => {
  )}
  </div>
 
- <MailSettingsCard onNotify={showToast} />
-
+ {berubah && (
+ <div className='sticky bottom-20 lg:bottom-4 z-30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-md border border-honey-line bg-honey-wash shadow-lg'>
+ <span className='text-xs font-semibold text-honey-deep'>Ada perubahan yang belum disimpan.</span>
+ <div className='flex gap-2'>
+ <button type='button' onClick={loadSettings} disabled={saving} className='px-3 py-2 rounded-md border border-line bg-surface text-xs font-semibold text-ink hover:bg-surface-alt cursor-pointer'>
+ Batalkan
+ </button>
+ <button type='submit' disabled={saving} className='flex items-center gap-2 px-4 py-2 rounded-md bg-pine hover:bg-pine-soft disabled:opacity-50 text-surface text-xs font-semibold cursor-pointer'>
+ {saving ? <Loader2 className='w-4 h-4 animate-spin' /> : <CheckCircle2 className='w-4 h-4' />}
+ Simpan Pengaturan
+ </button>
+ </div>
+ </div>
+ )}
  </form>
+
+ {/* Di luar form utama: kartu email punya tombol simpan sendiri. Dulu ikut di
+     dalam form, sehingga menekan Enter di kolom email justru menyimpan
+     pengaturan sistem, bukan konfigurasi email. */}
+ <MailSettingsCard onNotify={showToast} />
  </div>
  );
 };
