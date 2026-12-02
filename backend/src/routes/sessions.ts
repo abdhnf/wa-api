@@ -262,7 +262,8 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
   /**
    * Status "dikenal" sejumlah nomor bagi sesi ini (maks 1000 per panggilan),
    * untuk pratinjau kampanye. Sumber: `inbox` (pernah mengirim pesan ke sesi
-   * ini) atau `tctoken` (token kontak tepercaya WhatsApp). Token tidak pernah
+   * ini) atau `tctoken` (token kontak tepercaya WhatsApp). `riwayat: true` =
+   * belum dikenal tetapi pernah delivered/read ≤ 90 hari. Token tidak pernah
    * dikembalikan. Nomor yang tidak valid dilaporkan di `tidakValid`.
    */
   app.post('/api/v1/sessions/:id/kontak-dikenal', { preHandler: requireAuth }, async (req, reply) => {
@@ -286,6 +287,8 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
       inbox: hasil.filter((h) => h.sumber === 'inbox').length,
       tctoken: hasil.filter((h) => h.sumber === 'tctoken').length,
       baru: hasil.filter((h) => !h.dikenal).length,
+      // Bagian dari `baru` yang pernah delivered/read ≤ 90 hari (kuota ×3, bukan bebas).
+      riwayat: hasil.filter((h) => h.riwayat).length,
     };
     return { sessionId: id, tokenDiperiksa, ringkasan, hasil, tidakValid };
   });

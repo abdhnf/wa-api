@@ -12,7 +12,7 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai } from './db.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai, terakhirTerkirimKe, hitungPenerimaBerriwayat, HARI_RIWAYAT_KIRIM } from './db.js';
 import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, bagiAnggaranJeda, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, KALI_DITANDAI, type AntiBanPreset, type AntiBanState, type ModeKontakDitandai, type SumberDikenal } from './antiban.js';
 import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
@@ -45,6 +45,31 @@ function prioritasEfektif(m: { priority?: string; batchId?: string }): 'high' | 
  * - Queue per session (FIFO) + anti-ban engine (RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer)
  * - State anti-ban persist ke SQLite per session
  */
+/** Preset yang boleh menjadi dasar Custom. */
+const PRESET_DASAR = ['strict', 'balanced', 'broadcast'] as const;
+type IdPresetDasar = (typeof PRESET_DASAR)[number];
+const isPresetDasar = (v: unknown): v is IdPresetDasar => typeof v === 'string' && (PRESET_DASAR as readonly string[]).includes(v);
+
+/**
+ * Preset yang menjadi dasar merge config sesi.
+ *
+ * Custom memakai `config.basePreset`. Dulu Custom selalu jatuh ke Balanced
+ * (`ANTIBAN_PRESETS[preset] || balanced`), sehingga field yang tidak diisi —
+ * mis. `kontakBaru.rasioMenahan`, `rateLimiter.distraction` — diam-diam ikut
+ * Balanced (insiden prod 2 Des 2026: 200/hari menjadi 50). Custom lama tanpa
+ * basePreset tetap Balanced supaya perilakunya tidak berubah diam-diam;
+ * `lama: true` dipakai panel untuk memperingatkan operator.
+ */
+function presetDasar(preset: string, config: any): { preset: AntiBanPreset; id: IdPresetDasar; lama: boolean } {
+  if (preset === 'custom') {
+    const id = config?.basePreset;
+    if (isPresetDasar(id)) return { preset: ANTIBAN_PRESETS[id], id, lama: false };
+    return { preset: ANTIBAN_PRESETS.balanced, id: 'balanced', lama: true };
+  }
+  if (isPresetDasar(preset)) return { preset: ANTIBAN_PRESETS[preset], id: preset, lama: false };
+  return { preset: ANTIBAN_PRESETS.balanced, id: 'balanced', lama: false };
+}
+
 export class SessionManager {
   private engine: WhatsAppEngine;
   private priorityQueues = new Map<string, OutboundMessage[]>();
@@ -256,7 +281,7 @@ export class SessionManager {
 
     let cfg = { ...DEFAULT_ANTIBAN_CONFIG, ...config.antiBan };
     const sessionSettings = getSessionAntiBanSettings(sessionId);
-    const activePreset = ANTIBAN_PRESETS[sessionSettings.preset] || ANTIBAN_PRESETS.balanced;
+    const activePreset = presetDasar(sessionSettings.preset, sessionSettings.config).preset;
 
     // Cek profil nomor dari database
     const dbSession = dbListSessions().find((s: SessionInfo) => s.id === sessionId);
@@ -403,6 +428,51 @@ export class SessionManager {
       batas: ab.batasTanpaOptIn,
       ...tanda,
     };
+  }
+
+  /**
+   * Setelan berubah → lepas jeda yang dipasang GUARD supaya processQueue
+   * menilai ulang dengan setelan baru; guard yang masih menahan akan menjeda
+   * lagi. Dulu antrean tetap dijeda sampai jadwal auto-resume (bisa 1 jam).
+   * Tidak disentuh: jeda manual operator, "jeda semua", dan jeda risiko
+   * CRITICAL yang memang menunggu keputusan operator.
+   */
+  private evaluasiUlangJedaGuard(sessionId: string, sebab: string): boolean {
+    const jeda = this.pausedSessions.get(sessionId);
+    if (!jeda?.isPaused || jeda.sumber === 'manual' || jeda.semua) return false;
+    if (/CRITICAL/.test(jeda.reason ?? '')) return false;
+    console.log(`[session:${sessionId}] ${sebab}: jeda guard ("${jeda.reason}") dilepas untuk dinilai ulang.`);
+    this.resumeQueue(sessionId);
+    return true;
+  }
+
+  /**
+   * Pastikan status riwayat kirim nomor ini (delivered/read ≤ 90 hari) sudah
+   * diketahui guard. Hasil negatif di-cache 15 menit oleh guard.
+   */
+  private muatRiwayatKontak(sessionId: string, ab: { kontakBaru: KontakBaruGuard }, nomor: string): void {
+    if (!ab.kontakBaru.perluCekRiwayat(nomor)) return;
+    try {
+      ab.kontakBaru.catatRiwayat(nomor, terakhirTerkirimKe(sessionId, nomor));
+    } catch (e) {
+      // Gagal baca DB: perlakukan sebagai kontak baru (lebih aman), coba lagi nanti.
+      console.warn(`[session:${sessionId}] Gagal cek riwayat kirim ${nomor}:`, e);
+    }
+  }
+
+  private cacheJumlahRiwayat = new Map<string, { n: number | null; pada: number }>();
+  /** Jumlah penerima berriwayat (90 hari), di-cache 5 menit untuk panel. */
+  private jumlahPenerimaBerriwayat(sessionId: string): number | null {
+    const c = this.cacheJumlahRiwayat.get(sessionId);
+    if (c && Date.now() - c.pada < 5 * 60_000) return c.n;
+    let n: number | null = null;
+    try {
+      n = hitungPenerimaBerriwayat(sessionId);
+    } catch {
+      n = null;
+    }
+    this.cacheJumlahRiwayat.set(sessionId, { n, pada: Date.now() });
+    return n;
   }
 
   private cacheJumlahToken = new Map<string, { n: number | null; pada: number }>();
@@ -1350,7 +1420,21 @@ export class SessionManager {
       return {
         numberProfile: dbSession?.numberProfile || 'mature',
         preset: settings.preset,
+        // Untuk Custom: preset dasar merge; basePresetLama = Custom lama tanpa
+        // basePreset (dasar Balanced), panel memperingatkan operator.
+        basePreset: presetDasar(settings.preset, settings.config).id,
+        basePresetLama: presetDasar(settings.preset, settings.config).lama,
         presets: ANTIBAN_PRESETS,
+        // Nilai lengkap tiap preset dasar (default + preset), untuk isi cepat
+        // dialog Custom di panel: ANTIBAN_PRESETS hanya memuat yang berbeda dari default.
+        presetsLengkap: Object.fromEntries(PRESET_DASAR.map((id) => {
+          const p = ANTIBAN_PRESETS[id];
+          return [id, {
+            rateLimiter: { ...DEFAULT_ANTIBAN_CONFIG, ...config.antiBan, ...p.rateLimiter },
+            kontakBaru: { ...DEFAULT_KONTAK_BARU_CONFIG, ...p.kontakBaru },
+            replyRatio: { ...p.replyRatio },
+          }];
+        })),
         currentConfig: {
           rateLimiter: ab.rateLimiter.getConfig(),
           replyRatio: ab.replyRatio.getConfig(),
@@ -1377,6 +1461,9 @@ export class SessionManager {
           // tindih dengan kontakDikenal/inbox). kontakDikenalToken hanya
           // menghitung token yang sudah dicek guard sejak proses berjalan.
           kontakBerToken: this.jumlahTokenKontak(sessionId),
+          // Penerima delivered/read dalam 90 hari (kategori "riwayat", kuota ×3).
+          kontakRiwayat: this.jumlahPenerimaBerriwayat(sessionId),
+          hariRiwayat: HARI_RIWAYAT_KIRIM,
         },
         jamKirim: this.statusJamKirim(sessionId),
         healthDiakuiSampai: this.healthDiakui(sessionId) ? this.healthDiakuiSampai.get(sessionId) : null,
@@ -1416,10 +1503,28 @@ export class SessionManager {
   }
 
   updateAntiBanSettings(sessionId: string, preset: string, customConfig?: any) {
-    saveSessionAntiBanSettings(sessionId, preset, customConfig || null);
+    // Custom selalu disimpan bersama preset dasarnya: yang diminta, atau preset
+    // yang aktif sebelum pindah ke Custom, atau basePreset Custom sebelumnya.
+    // Custom lama tanpa basePreset dibiarkan tanpa (= Balanced, lihat presetDasar).
+    let configSimpan = customConfig || null;
+    if (preset === 'custom') {
+      const sebelum = getSessionAntiBanSettings(sessionId);
+      const base = isPresetDasar(customConfig?.basePreset)
+        ? customConfig.basePreset
+        : sebelum.preset !== 'custom' && isPresetDasar(sebelum.preset)
+          ? sebelum.preset
+          : isPresetDasar(sebelum.config?.basePreset)
+            ? sebelum.config.basePreset
+            : undefined;
+      configSimpan = { ...(customConfig || {}), ...(base ? { basePreset: base } : {}) };
+      if (!base) delete configSimpan.basePreset;
+    }
+    saveSessionAntiBanSettings(sessionId, preset, configSimpan);
+    customConfig = configSimpan;
     // Reload / re-apply ke memory
     const ab = this.getAntiBan(sessionId);
-    const targetPreset = ANTIBAN_PRESETS[preset] || ANTIBAN_PRESETS.balanced;
+    const dasar = presetDasar(preset, configSimpan);
+    const targetPreset = dasar.preset;
 
     let mergedRateLimiter = { ...DEFAULT_ANTIBAN_CONFIG, ...config.antiBan };
     if (targetPreset && targetPreset.rateLimiter) {
@@ -1455,12 +1560,13 @@ export class SessionManager {
     });
     ab.batasTanpaOptIn = targetPreset?.kontakBaruTanpaOptIn;
 
-    // Jika preset broadcast atau dinonaktifkan, bersihkan cooldown lama yang tersangkut
-    if (preset === 'broadcast' || mergedReplyRatio.enabled === false) {
+    // Jika preset (dasar) broadcast atau dinonaktifkan, bersihkan cooldown lama yang tersangkut
+    if (dasar.id === 'broadcast' || mergedReplyRatio.enabled === false) {
       ab.replyRatio.resetCooldown();
       this.persistAntiBan(sessionId);
     }
 
+    this.evaluasiUlangJedaGuard(sessionId, 'Setelan anti-ban berubah');
     return this.getAntiBanStatus(sessionId);
   }
 
@@ -1512,11 +1618,7 @@ export class SessionManager {
   setJamKirimSetelan(sessionId: string, ubah: Partial<SetelanJamKirim>) {
     const baru: SetelanJamKirim = { ...getJamKirimSetelan(sessionId), ...ubah };
     simpanJamKirimSetelan(sessionId, baru);
-    const jeda = this.pausedSessions.get(sessionId);
-    if (jeda?.isPaused && jeda.sumber !== 'manual' && !jeda.semua && /jam kirim/i.test(jeda.reason ?? '')) {
-      console.log(`[session:${sessionId}] Setelan jam kirim berubah, jeda jam kirim dilepas untuk dinilai ulang.`);
-      this.resumeQueue(sessionId);
-    }
+    this.evaluasiUlangJedaGuard(sessionId, 'Setelan jam kirim berubah');
     return this.statusJamKirim(sessionId);
   }
 
@@ -1540,6 +1642,8 @@ export class SessionManager {
     return {
       sessionId,
       preset: status.preset,
+      basePreset: status.basePreset,
+      basePresetLama: status.basePresetLama,
       presets: Object.values(ANTIBAN_PRESETS).map((p) => ({
         id: p.id,
         name: p.name,
@@ -1577,6 +1681,7 @@ export class SessionManager {
         peringatan: kb.faktor?.peringatan ?? null,
         // inbox dan tctoken bisa tumpang tindih (kebanyakan kontak yang pernah chat juga ber-token).
         kontakDikenal: { inbox: kb.kontakDikenal, tctoken: kb.kontakBerToken ?? kb.kontakDikenalToken },
+        kontakRiwayat: kb.kontakRiwayat ?? null,
       },
       // Perlakuan batch bertanda "penerima sudah mengenal nomor ini" (optIn).
       kontakDitandai: {
@@ -1633,11 +1738,7 @@ export class SessionManager {
    */
   setKontakDitandai(sessionId: string, mode: ModeKontakDitandai) {
     simpanKontakDitandai(sessionId, mode);
-    const jeda = this.pausedSessions.get(sessionId);
-    if (jeda?.isPaused && jeda.sumber !== 'manual' && !jeda.semua && /kontak (baru|bertanda)/i.test(jeda.reason ?? '')) {
-      console.log(`[session:${sessionId}] Setelan kontak ditandai berubah, jeda kuota kontak baru dilepas untuk dinilai ulang.`);
-      this.resumeQueue(sessionId);
-    }
+    this.evaluasiUlangJedaGuard(sessionId, 'Setelan kontak ditandai berubah');
   }
 
   /**
@@ -1648,11 +1749,11 @@ export class SessionManager {
    */
   async cekKontakDikenal(sessionId: string, nomor: string[]): Promise<{
     tokenDiperiksa: boolean;
-    hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null }[];
+    hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null; riwayat: boolean }[];
   }> {
     const ab = this.getAntiBan(sessionId);
     let tokenDiperiksa = typeof this.engine.cekTokenKontak === 'function';
-    const hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null }[] = [];
+    const hasil: { nomor: string; dikenal: boolean; sumber: SumberDikenal | null; riwayat: boolean }[] = [];
     for (const n of nomor) {
       if (tokenDiperiksa && ab.kontakBaru.perluCekToken(n)) {
         try {
@@ -1664,7 +1765,9 @@ export class SessionManager {
         }
       }
       const sumber = ab.kontakBaru.sumberDikenal(n);
-      hasil.push({ nomor: n, dikenal: sumber !== null, sumber });
+      if (!sumber) this.muatRiwayatKontak(sessionId, ab, n);
+      // riwayat = bukan dikenal, tetapi pernah delivered/read ≤ 90 hari (kuota ×3).
+      hasil.push({ nomor: n, dikenal: sumber !== null, sumber, riwayat: !sumber && ab.kontakBaru.adaRiwayat(n) });
     }
     return { tokenDiperiksa, hasil };
   }
@@ -1971,6 +2074,7 @@ export class SessionManager {
             // Urutan: dikenal (inbox) → dikenal (tctoken) → batch bertanda
             // "penerima sudah mengenal" (optIn) → kontak baru.
             await this.muatTokenKontak(sessionId, ab, msg.to);
+            this.muatRiwayatKontak(sessionId, ab, msg.to);
             const modeDitandai = getKontakDitandai(sessionId);
             const kb = ab.kontakBaru.canSend(
               msg.to,
@@ -1983,7 +2087,11 @@ export class SessionManager {
               if (kb.metrics.enabled === false) return 'Anggaran kontak baru tidak aktif';
               if (kb.metrics.sudahDihitung) return 'Nomor ini sudah dihitung dalam 24 jam terakhir';
               if (kb.kategori === 'ditandai' && kb.metrics.kelonggaranAktif && modeDitandai === 'batasUmum') return 'Batch bertanda "penerima sudah mengenal": ikut batas umum sesi';
-              const label = kb.kategori === 'ditandai' && kb.metrics.kelonggaranAktif ? `Kontak bertanda masih dalam kuota ×${KALI_DITANDAI}` : 'Kontak baru masih dalam kuota';
+              const label = !kb.metrics.kelonggaranAktif
+                ? 'Kontak baru masih dalam kuota'
+                : kb.kategori === 'ditandai'
+                  ? `Kontak bertanda masih dalam kuota ×${KALI_DITANDAI}`
+                  : `Kontak berriwayat kirim (≤${HARI_RIWAYAT_KIRIM} hari) masih dalam kuota ×${KALI_DITANDAI}`;
               return `${label} (${kb.metrics.terpakaiHari ?? '-'}/${kb.metrics.hari ?? '-'} per 24 jam)`;
             })();
             recordGuardDecision({
@@ -1995,8 +2103,22 @@ export class SessionManager {
               threshold: {
                 maxPerHari: ab.batasTanpaOptIn?.maxPerHari ?? kbCfg.maxPerHari,
                 maxPerJam: ab.batasTanpaOptIn?.maxPerJam ?? kbCfg.maxPerJam,
+                // Batas yang BENAR-BENAR dipakai untuk pesan ini (setelah faktor
+                // umur/reputasi/blokir dan pengali kategori). maxPerHari/maxPerJam
+                // di atas hanya batas dasar config. null = tidak dibatasi kuota
+                // kontak baru (kontak dikenal, guard nonaktif, atau batasUmum).
+                batasEfektif: {
+                  hari: typeof kb.metrics.hari === 'number' ? kb.metrics.hari : null,
+                  jam: typeof kb.metrics.jam === 'number' ? kb.metrics.jam : null,
+                  kali: typeof kb.metrics.kali === 'number' ? kb.metrics.kali : null,
+                  kategori: kb.kategori,
+                  faktor: kb.metrics.umur !== undefined
+                    ? { umur: kb.metrics.umur, reputasi: kb.metrics.reputasi, blokir: kb.metrics.blokir }
+                    : null,
+                },
                 kaliDitandai: KALI_DITANDAI,
                 modeDitandai,
+                rasioMenahan: kbCfg.rasioMenahan,
                 minRasioBalasan: kbCfg.minRasioBalasan,
               },
             });

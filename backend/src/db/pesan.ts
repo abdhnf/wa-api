@@ -427,6 +427,40 @@ export function saveAntiBanState(sessionId: string, state: string): void {
 export const CEK_NOMOR_TTL_MS = 30 * 24 * 3600 * 1000;
 
 /** Hasil cek nomor yang masih segar, atau null bila belum pernah / kedaluwarsa. */
+/** Batas riwayat kirim yang dianggap "pernah berkomunikasi" oleh guard kontak baru. */
+export const HARI_RIWAYAT_KIRIM = 90;
+
+/** Ubah created_at (ISO, atau format lama `YYYY-MM-DD HH:MM:SS` UTC) menjadi ms. */
+function waktuDb(t: string | null | undefined): number | null {
+  if (!t) return null;
+  const ms = Date.parse(t.includes('T') ? t : `${t.replace(' ', 'T')}Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Kapan terakhir sesi ini mengirim pesan ke `nomor` yang berstatus delivered
+ * atau read, dalam HARI_RIWAYAT_KIRIM hari terakhir. null = tidak ada.
+ * `julianday` dipakai karena created_at punya dua format (lihat waktuDb).
+ */
+export function terakhirTerkirimKe(sessionId: string, nomor: string): number | null {
+  const row = db.prepare(
+    `SELECT MAX(created_at) AS t FROM messages
+     WHERE session_id = ? AND recipient = ? AND status IN ('delivered', 'read')
+       AND julianday(created_at) >= julianday('now', ?)`,
+  ).get(sessionId, nomor, `-${HARI_RIWAYAT_KIRIM} days`) as { t: string | null } | undefined;
+  return waktuDb(row?.t);
+}
+
+/** Jumlah penerima berbeda berstatus delivered/read dalam HARI_RIWAYAT_KIRIM hari (untuk panel). */
+export function hitungPenerimaBerriwayat(sessionId: string): number {
+  const row = db.prepare(
+    `SELECT COUNT(DISTINCT recipient) AS n FROM messages
+     WHERE session_id = ? AND status IN ('delivered', 'read')
+       AND julianday(created_at) >= julianday('now', ?)`,
+  ).get(sessionId, `-${HARI_RIWAYAT_KIRIM} days`) as { n: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
 export function getCekNomor(nomor: string, now = Date.now()): boolean | null {
   const row = db.prepare('SELECT ada, dicek_pada FROM cek_nomor_wa WHERE nomor = ?').get(nomor) as any;
   if (!row || now - Number(row.dicek_pada) > CEK_NOMOR_TTL_MS) return null;
