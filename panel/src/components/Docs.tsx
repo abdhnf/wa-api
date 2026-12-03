@@ -1110,7 +1110,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/chatbot/flows',
-  desc: 'Tambah aturan. matchType: exact | contains | keyword | regex. sessionId kosong = semua sesi. Wajib punya replyText atau steps.',
+  desc: 'Tambah aturan. matchType: exact | contains | keyword | regex. sessionId kosong = semua sesi. Wajib punya replyText, replyMessage, atau steps. replyMessage = balasan teks/media/lokasi ({type:"text",text} | {type:"media",mediaUrl,mediaType,fileName?,text?} | {type:"location",location:{latitude,longitude,name?,address?}}). templateId + templateTitle menandai isi berasal dari template dashboard. {{nama}} dan {{phone}} diisi dari pengirim; spintax {a|b} dipilih per kiriman.',
   auth: 'X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/chatbot/flows \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -1123,7 +1123,7 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'PATCH',
   path: '/chatbot/flows/:id',
-  desc: 'Ubah aturan. Field yang dikirim saja yang berubah, jadi menonaktifkan cukup dengan {"enabled":false}.',
+  desc: 'Ubah aturan. Field yang dikirim saja yang berubah, jadi menonaktifkan cukup dengan {"enabled":false}. templateId: null melepas aturan dari template (isi terakhir tetap dipakai). Aturan hasil ubahan tetap harus punya balasan.',
   auth: 'X-API-Key',
   curl: `curl -s -X PATCH ${API_BASE}/chatbot/flows/bot_1a2b3c \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
@@ -1143,14 +1143,46 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'POST',
   path: '/chatbot/test',
-  desc: 'Uji aturan TANPA mengirim WhatsApp. Kembalikan balasan yang AKAN dikirim, termasuk langkah alur berikutnya.',
+  desc: 'Uji aturan TANPA mengirim WhatsApp. Kembalikan balasan yang AKAN dikirim (replyMessage lengkap, flowName), termasuk langkah alur berikutnya. Kirim currentFlowId + currentStep untuk menguji jawaban menu.',
   auth: 'X-API-Key',
   curl: `curl -s -X POST ${API_BASE}/chatbot/test \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  -H"Content-Type: application/json" \\\n
  -d '{"sessionId":"sess-abc","text":"menu"}' | jq .`,
   body: '{\n  "sessionId": "sess-abc",\n  "text": "menu"\n}',
-  response: '{"optOut":false,"matched":true,"reply":"Ketik 1 untuk harga, 2 untuk jam buka.","flowId":"bot_1a2b3c","nextStep":null,"selesai":true,"totalAturanDiperiksa":3}',
+  response: '{"optOut":false,"matched":true,"reply":"Ketik 1 untuk harga, 2 untuk jam buka.","replyMessage":{"type":"text","text":"Ketik 1 untuk harga, 2 untuk jam buka."},"flowId":"bot_1a2b3c","flowName":"Menu utama","ulang":false,"nextStep":null,"selesai":true,"totalAturanDiperiksa":3}',
+ },
+ {
+  method: 'PUT',
+  path: '/chatbot/templates/:templateId',
+  desc: 'Dipanggil dashboard saat template diubah: perbarui isi (replyMessage) dan judul di semua aturan milik akun ini yang memakai templateId tersebut.',
+  auth: 'X-API-Key',
+  curl: `curl -s -X PUT ${API_BASE}/chatbot/templates/42 \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"title":"Brosur","replyMessage":{"type":"text","text":"Halo {{nama}}"}}' | jq .`,
+  body: '{\n  "title": "Brosur",\n  "replyMessage": { "type": "text", "text": "Halo {{nama}}" }\n}',
+  response: '{"success":true,"templateId":"42","updated":2}',
+ },
+ {
+  method: 'DELETE',
+  path: '/chatbot/templates/:templateId',
+  desc: 'Dipanggil dashboard saat template dihapus: aturan yang memakainya dinonaktifkan (tidak dihapus) sampai diberi template pengganti.',
+  auth: 'X-API-Key',
+  curl: `curl -s -X DELETE ${API_BASE}/chatbot/templates/42 \\\n -H"X-API-Key: ${getUserApiKey()}" | jq .`,
+  response: '{"success":true,"templateId":"42","total":2,"disabled":2}',
+ },
+ {
+  method: 'POST',
+  path: '/chatbot/sessions/resume',
+  desc: 'Aktifkan bot lagi untuk satu kontak yang sedang dijeda karena operator membalas manual (jeda bawaan 24 jam).',
+  auth: 'X-API-Key',
+  curl: `curl -s -X POST ${API_BASE}/chatbot/sessions/resume \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"sessionId":"sess-abc","contactPhone":"628123456789"}' | jq .`,
+  body: '{\n  "sessionId": "sess-abc",\n  "contactPhone": "628123456789"\n}',
+  response: '{"success":true}',
  },
  {
   method: 'GET',

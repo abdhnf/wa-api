@@ -801,7 +801,7 @@ export async function apiDeleteChatbotFlow(id: string) {
   return request(`/chatbot/flows/${id}`, { method: 'DELETE' });
 }
 
-export async function apiTestChatbot(payload: { sessionId: string; text: string; currentFlowId?: string; currentStep?: string }) {
+export async function apiTestChatbot(payload: { sessionId: string; text: string; currentFlowId?: string | null; currentStep?: string | null }) {
   return request('/chatbot/test', { method: 'POST', body: JSON.stringify(payload) });
 }
 
@@ -811,6 +811,11 @@ export async function apiGetChatbotSessions(limit = 50) {
 
 export async function apiGetChatbotOptouts() {
   return request('/chatbot/optouts');
+}
+
+/** Aktifkan lagi bot untuk satu kontak yang sedang dijeda karena operator membalas manual. */
+export async function apiResumeChatbotContact(sessionId: string, contactPhone: string) {
+  return request('/chatbot/sessions/resume', { method: 'POST', body: JSON.stringify({ sessionId, contactPhone }) });
 }
 
 export async function apiDeleteChatbotOptout(sessionId: string, contactPhone: string) {

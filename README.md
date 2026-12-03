@@ -330,6 +330,9 @@ wa-api/
 | `POST` | `/api/v1/chatbot/test` | Uji aturan tanpa mengirim WhatsApp | API Key / JWT |
 | `GET` | `/api/v1/chatbot/sessions` | Percakapan yang sedang berjalan | API Key / JWT |
 | `GET` | `/api/v1/chatbot/optouts` | Kontak yang meminta berhenti | API Key / JWT |
+| `POST` | `/api/v1/chatbot/sessions/resume` | Aktifkan bot lagi untuk kontak yang dijeda operator | API Key / JWT |
+| `PUT` | `/api/v1/chatbot/templates/:templateId` | Perbarui salinan isi template di semua aturan yang memakainya | API Key / JWT |
+| `DELETE` | `/api/v1/chatbot/templates/:templateId` | Nonaktifkan aturan yang memakai template yang dihapus | API Key / JWT |
 | `GET` | `/api/v1/api-logs` | Lihat histori API logs dengan paginasi & filter | Bearer (Admin) |
 | `DELETE` | `/api/v1/api-logs` | Hapus log terpilih atau bersihkan seluruh histori | Bearer (Admin) |
 
@@ -461,6 +464,11 @@ satu variabel lingkungan dan header `X-WA-Webhook-Id` boleh diabaikan.
 Percobaan ulang: 1m → 5m → 30m → 2h → 6h, maksimal 5 kali. HTTP 4xx (selain 408
 dan 429) dianggap permanen dan tidak diulang.
 
+**Adil per webhook.** Tiap putaran worker mengambil paling banyak 5 kiriman per
+webhook (100 total). Webhook dikirim paralel; kiriman satu webhook berurutan dan
+berhenti di kegagalan pertama. Penerima yang lambat atau mati hanya menahan
+antreannya sendiri, tidak menunda webhook lain.
+
 **Masa simpan body.** Body pengiriman berisi isi pesan pelanggan, jadi setelah
 pengiriman selesai (sukses maupun gagal permanen) isinya dikosongkan setelah
 `WEBHOOK_PAYLOAD_RETENTION_HOURS` jam (default 24). Barisnya tetap ada sebagai
@@ -500,6 +508,40 @@ Perilaku yang perlu diketahui:
   mekanisme yang sama, jadi tidak ada dua perilaku berbeda.
 - **Pengirim berbentuk `@lid`** diselesaikan ke nomor aslinya lewat
   `lid_mappings`. Bila pemetaannya belum diketahui, bot diam.
+- **Pengiriman manual apa pun menjeda bot 24 jam** untuk kontak itu — teks,
+  media, maupun lokasi, dari panel atau integrasi, selama tanpa `batchId`.
+  Aktifkan lagi lebih awal dengan `POST /chatbot/sessions/resume`
+  (`{"sessionId","contactPhone"}`) atau tombol di panel.
+- **Jeda balas ulang (`cooldownSeconds`) per aturan**, dihitung saat aturan itu
+  memulai percakapan. Jawaban menu bertingkat tidak terkena jeda.
+- **Posisi alur kedaluwarsa 2 jam.** Kontak yang kembali keesokan harinya mulai
+  dari awal, bukan dari menu yang ditinggalkannya. Jawaban yang tidak dikenali
+  di sebuah langkah diulang paling banyak 2 kali, lalu alur dilepas.
+- **Kata berhenti** hanya `STOP`, `BERHENTI`, `UNSUB` (dan variannya). "Batal"
+  tidak lagi dianggap berhenti permanen.
+
+**Balasan teks, media, atau lokasi.** Selain `replyText`, aturan bisa memakai
+`replyMessage`:
+
+```json
+{ "type": "media", "mediaUrl": "https://…/brosur.jpg", "mediaType": "image", "text": "Caption" }
+{ "type": "location", "location": { "latitude": -7.56, "longitude": 110.85, "name": "Kantor" } }
+```
+
+Urutan pakai: `replyMessage` → `replyMediaUrl` lama (gambar dengan `replyText`
+sebagai caption) → `replyText`. `{{nama}}`/`{{name}}` diisi nama profil
+WhatsApp pengirim, `{{phone}}`/`{{nomor}}` nomornya, dan spintax `{Halo|Hai}`
+dipilih per kiriman. Variabel lain (field kontak kustom dashboard) tidak dikenal
+bot dan dihapus.
+
+**Balasan dari template dashboard.** wa-broadcast-dashboard mengirim isi
+template sebagai `replyMessage` beserta `templateId` dan `templateTitle`. Isi
+disalin ke aturan, sehingga bot tetap membalas walau dashboard mati. Saat
+template diubah, dashboard memanggil `PUT /chatbot/templates/:templateId`
+(`{"title","replyMessage"}`) untuk memperbarui salinannya; saat template
+dihapus, `DELETE` menonaktifkan aturan itu (bukan menghapus) sampai diberi
+template pengganti. Mengirim `templateId: null` lewat `PATCH /chatbot/flows/:id`
+melepas aturan dari template.
 
 Uji aturan tanpa mengirim apa pun:
 

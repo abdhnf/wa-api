@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Webhook, Plus, Trash2, Send, RefreshCw, Loader2, CheckCircle2,
-  XCircle, Clock, AlertTriangle, Copy, Check, Power, KeyRound, Pencil, History,
+  XCircle, Clock, AlertTriangle, Copy, Check, KeyRound, Pencil, History, ChevronRight,
 } from 'lucide-react';
 import {
   apiGetWebhooks, apiCreateWebhook, apiDeleteWebhook, apiUpdateWebhook,
@@ -42,6 +42,21 @@ interface DeliveryItem {
 }
 
 const SEMUA_EVENT = ['message.received', 'message.status', 'session.status'];
+
+/**
+ * Waktu dari server ke jam lokal.
+ *
+ * Kolom waktu webhook disimpan SQLite sebagai `YYYY-MM-DD HH:MM:SS` UTC tanpa
+ * penanda zona. Dulu ditampilkan mentah, sehingga "sukses terakhir 10:07"
+ * sebenarnya 17:07 WIB — operator membaca integrasi yang sehat sebagai mati
+ * tujuh jam.
+ */
+function fmtWaktu(s: string | null | undefined): string {
+  if (!s) return '—';
+  const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z');
+  if (Number.isNaN(d.getTime())) return s;
+  return d.toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 /**
  * Rapikan body JSON untuk ditampilkan.
@@ -137,6 +152,8 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
   const [disalin, setDisalin] = useState(false);
 
   const [aktif, setAktif] = useState<WebhookItem | null>(null);
+  // Webhook yang dialog detailnya terbuka.
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryItem[]>([]);
   const [memuatRiwayat, setMemuatRiwayat] = useState(false);
   const [payloadLihat, setPayloadLihat] = useState<DeliveryItem | null>(null);
@@ -294,6 +311,7 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
     try {
       await apiDeleteWebhook(hapusTarget.id);
       if (aktif?.id === hapusTarget.id) setAktif(null);
+      if (detailId === hapusTarget.id) setDetailId(null);
       setHapusTarget(null);
       await muat();
       showToast('Webhook dihapus', 'success');
@@ -338,10 +356,11 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
   };
 
   const statusIkon = (s: DeliveryItem['status']) => {
-    if (s === 'success') return <CheckCircle2 className="w-4 h-4 text-emerald-600" />;
-    if (s === 'failed') return <XCircle className="w-4 h-4 text-red-600" />;
-    return <Clock className="w-4 h-4 text-amber-600" />;
+    if (s === 'success') return <CheckCircle2 className="w-3.5 h-3.5 text-pine" />;
+    if (s === 'failed') return <XCircle className="w-3.5 h-3.5 text-clay" />;
+    return <Clock className="w-3.5 h-3.5 text-honey-deep" />;
   };
+  const LABEL_STATUS: Record<DeliveryItem['status'], string> = { success: 'Terkirim', failed: 'Gagal', pending: 'Menunggu' };
 
   const namaSesi = (id: string) => sessions.find((s) => s.id === id)?.name || id;
 
@@ -383,77 +402,98 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
     );
   };
 
+  const tindakanDetail = (aksi: 'ubah' | 'uji' | 'riwayat' | 'secret', hook: WebhookItem) => {
+    if (aksi === 'ubah') bukaFormUbah(hook);
+    else if (aksi === 'uji') void uji(hook);
+    else if (aksi === 'secret') setRotasiTarget(hook);
+    else { setDetailId(null); bukaRiwayat(hook); }
+  };
+
+  // Status per webhook untuk ringkasan kepala halaman.
+  const jumlahAktif = hooks.filter((h) => h.status === 'active').length;
+  const jumlahGagal = hooks.filter((h) => h.status === 'active' && (h.failureCount ?? 0) > 0).length;
+  const detail = detailId ? hooks.find((h) => h.id === detailId) ?? null : null;
+  const adaDialogLain = formOpen || Boolean(hapusTarget) || Boolean(rotasiTarget);
+
+  const th = 'px-2.5 py-2.5 font-semibold';
+  const td = 'px-2.5 py-2.5 align-middle';
+
   return (
     <div className="space-y-6 wa-page">
-      {/*
-        Header mengikuti pola halaman Playground dan API Logs: satu kartu
-        berisi ikon, judul, keterangan, dan aksi.
-      */}
-      <div className="bg-surface border border-line rounded-md p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-md bg-pine-wash text-pine border border-pine-line/60 flex items-center justify-center shrink-0">
-            <Webhook className="w-5 h-5" />
+      {/* Kepala halaman: pola yang sama dengan Sessions, Users, Chatbot. */}
+      <div className="bg-surface border border-line rounded-md">
+        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-md bg-pine-wash text-pine border border-pine-line/60 flex items-center justify-center shrink-0">
+              <Webhook className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-ink">Webhook</h2>
+              <p className="text-xs text-ink-muted">
+                Kirim event ke aplikasi lain. Setiap kiriman ditandatangani HMAC-SHA256 dan dicoba ulang bila gagal.
+              </p>
+            </div>
           </div>
-          {/*
-            `min-w-0` wajib di dua tingkat: tanpa itu teks keterangan menolak
-            menyusut, dan pada lebar 640-1024px tombol di kanan terdorong
-            keluar kartu (terukur 6px di 753px).
-          */}
-          <div className="min-w-0">
-            <h2 className="text-base font-bold text-ink">Webhook</h2>
-            <p className="text-xs text-ink-muted">
-              Kirim event ke aplikasi lain. Setiap kiriman ditandatangani HMAC-SHA256 dan dicoba ulang bila gagal.
-            </p>
+          <div className="flex items-center gap-2 sm:shrink-0">
+            <button
+              type="button"
+              onClick={() => void muat()}
+              disabled={loading}
+              className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>{loading ? 'Memuat…' : 'Muat ulang'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={bukaFormTambah}
+              className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-pine hover:bg-pine-soft rounded-md transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Tambah webhook</span>
+            </button>
           </div>
         </div>
-        {/*
-          `flex-wrap` pada grup aksi: pada lebar 640-1024px ruang untuk judul
-          dan tombol sama-sama sempit. Membiarkan tombol membungkus lebih baik
-          daripada mendorongnya keluar kartu.
-        */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => void muat()}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition shrink-0 disabled:opacity-50"
-            disabled={loading}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Muat ulang</span>
-          </button>
-          <button
-            onClick={bukaFormTambah}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-pine hover:bg-pine-soft rounded-md transition shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Tambah</span>
-          </button>
-        </div>
+        <dl className="grid grid-cols-3 border-t border-line divide-x divide-line text-center sm:text-left">
+          <div className="px-3 sm:px-5 py-2.5">
+            <dt className="text-[11px] text-ink-muted">Aktif</dt>
+            <dd className="text-sm font-bold text-ink tabular-nums">{jumlahAktif}<span className="text-xs font-normal text-ink-muted"> / {hooks.length}</span></dd>
+          </div>
+          <div className="px-3 sm:px-5 py-2.5">
+            <dt className="text-[11px] text-ink-muted">Sedang gagal</dt>
+            <dd className={`text-sm font-bold tabular-nums ${jumlahGagal ? 'text-clay' : 'text-ink'}`}>{jumlahGagal}</dd>
+          </div>
+          <div className="px-3 sm:px-5 py-2.5">
+            <dt className="text-[11px] text-ink-muted">Sukses terakhir</dt>
+            <dd className="text-sm font-bold text-ink tabular-nums truncate">{fmtWaktu(hooks.map((h) => h.lastSuccessAt).filter(Boolean).sort().at(-1))}</dd>
+          </div>
+        </dl>
       </div>
 
-      {/* Sub-tab, pola yang sama dengan halaman Monitor. */}
-      <div className="flex items-center gap-2 border-b border-line pb-3">
-        <button
-          onClick={() => setTab('webhook')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition ${
-            tab === 'webhook' ? 'bg-pine text-surface' : 'text-ink-muted hover:text-ink hover:bg-surface'
-          }`}
-        >
-          <Webhook className="w-3.5 h-3.5" /> Endpoint
-          {hooks.length > 0 && <span className="opacity-70">({hooks.length})</span>}
-        </button>
-        <button
-          onClick={() => {
-            setTab('riwayat');
-            // Buka tab tanpa pilihan: pakai webhook pertama supaya tabelnya
-            // tidak kosong hanya karena operator belum memilih apa pun.
-            if (!aktif && hooks.length > 0) pilihRiwayat(hooks[0].id);
-          }}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition ${
-            tab === 'riwayat' ? 'bg-pine text-surface' : 'text-ink-muted hover:text-ink hover:bg-surface'
-          }`}
-        >
-          <History className="w-3.5 h-3.5" /> Riwayat pengiriman
-        </button>
+      <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain -mx-1 px-1 pb-0.5" role="tablist" aria-label="Bagian webhook">
+        {([['webhook', 'Endpoint', hooks.length], ['riwayat', 'Riwayat pengiriman', undefined]] as const).map(([id, label, jumlah]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => {
+              setTab(id);
+              // Buka riwayat tanpa pilihan: pakai webhook pertama supaya tabelnya
+              // tidak kosong hanya karena operator belum memilih apa pun.
+              if (id === 'riwayat' && !aktif && hooks.length > 0) pilihRiwayat(hooks[0].id);
+            }}
+            className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-semibold transition ${
+              tab === id ? 'bg-ink text-surface border-ink' : 'bg-surface text-ink-soft border-line hover:border-line-strong'
+            }`}
+          >
+            {id === 'riwayat' && <History className="w-3.5 h-3.5" />}
+            {label}
+            {jumlah !== undefined && (
+              <span className={`min-w-5 px-1 rounded-sm text-[10px] font-mono tabular-nums text-center ${tab === id ? 'bg-surface/20' : 'bg-surface-alt text-ink-muted'}`}>{jumlah}</span>
+            )}
+          </button>
+        ))}
       </div>
 
       {secretBaru && (
@@ -468,124 +508,204 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
             <code className="flex-1 text-xs bg-surface border border-honey-line rounded px-2 py-1.5 break-all">
               {secretBaru}
             </code>
-            <button onClick={() => void salinSecret()} className="inline-flex items-center gap-1.5 px-3 h-9 rounded-md border border-line bg-surface text-sm shrink-0">
+            <button type="button" onClick={() => void salinSecret()} className="inline-flex items-center gap-1.5 px-3 h-9 rounded-md border border-line bg-surface text-sm shrink-0">
               {disalin ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
               {disalin ? 'Tersalin' : 'Salin'}
             </button>
           </div>
-          <button onClick={() => setSecretBaru(null)} className="text-xs text-honey-deep underline">
+          <button type="button" onClick={() => setSecretBaru(null)} className="text-xs text-honey-deep underline">
             Saya sudah menyimpannya
           </button>
         </div>
       )}
 
       {tab === 'webhook' && (
-        <>
-          {loading ? (
-            <div className="flex items-center gap-2 text-sm text-ink-soft">
-              <Loader2 className="w-4 h-4 animate-spin" /> Memuat…
+        <div className="bg-surface border border-line rounded-md overflow-hidden">
+          {loading && hooks.length === 0 ? (
+            <div className="p-4 space-y-2" aria-busy="true" aria-label="Memuat webhook">
+              {[0, 1, 2].map((i) => <div key={i} className="h-11 rounded-md bg-surface-alt/60 animate-pulse" />)}
             </div>
           ) : hooks.length === 0 ? (
-            <div className="rounded-md border border-dashed border-line p-8 text-center text-sm text-ink-soft">
-              Belum ada webhook. Tambahkan satu untuk mulai menerima event.
+            <div className="p-10 text-center">
+              <Webhook className="mx-auto text-ink-faint mb-3" size={32} />
+              <p className="text-sm font-semibold text-ink-soft">Belum ada webhook</p>
+              <p className="text-xs text-ink-faint mt-1">Tambahkan satu untuk mulai menerima event pesan dan status.</p>
             </div>
           ) : (
-            <div className="space-y-2">
-              {hooks.map((hook) => (
-                <div key={hook.id} className="rounded-md border border-line bg-surface p-3 sm:p-4">
-                  {/*
-                    Mobile: isi kartu dulu, aksi di baris sendiri di bawah.
-                    Enam tombol aksi tidak muat sebaris dengan badge status di
-                    360px, dan memaksanya membuat URL terhimpit jadi satu kata
-                    per baris. Di sm ke atas aksi kembali ke kanan.
-                  */}
-                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className={`text-[11px] px-1.5 py-0.5 rounded ${hook.status === 'active' ? 'bg-emerald-100 text-emerald-800' : 'bg-surface-sunken text-ink-soft'}`}>
-                          {hook.status === 'active' ? 'aktif' : 'nonaktif'}
-                        </span>
-                        {hook.sessionId ? (
-                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-pine-wash text-pine-deep">
-                            sesi {namaSesi(hook.sessionId)}
+            <div className="relative overflow-x-auto overscroll-x-contain">
+              <table className="w-full text-left text-xs min-w-[880px]">
+                <thead className="bg-surface-sunken text-ink-muted text-[11px] whitespace-nowrap border-b border-line">
+                  <tr>
+                    <th className={`${th} sticky left-0 z-10 bg-surface-sunken`}>Endpoint</th>
+                    <th className={th}>Event</th>
+                    <th className={th}>Cakupan</th>
+                    <th className={th}>Kesehatan</th>
+                    <th className={th}>Status</th>
+                    <th className={`${th} text-right`}><span className="sr-only">Aksi</span></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/70">
+                  {hooks.map((hook) => {
+                    const gagal = hook.failureCount ?? 0;
+                    return (
+                      <tr key={hook.id} onClick={() => setDetailId(hook.id)} className={`group cursor-pointer transition-colors hover:bg-surface-alt ${hook.status === 'active' ? '' : 'text-ink-muted'}`}>
+                        <td className={`${td} sticky left-0 z-[1] bg-surface group-hover:bg-surface-alt transition-colors shadow-[4px_0_6px_-4px_rgba(0,0,0,0.18)] md:shadow-none`}>
+                          <code className={`block max-w-[150px] sm:max-w-[260px] truncate font-mono text-[11px] ${hook.status === 'active' ? 'text-ink' : 'text-ink-muted'}`} title={hook.url}>{hook.url}</code>
+                          <span className="block text-[10px] text-ink-faint font-mono">secret {hook.secret}</span>
+                        </td>
+                        <td className={td}>
+                          <div className="flex flex-col gap-0.5">
+                            {hook.events.map((e) => <code key={e} className="text-[10px] text-ink-soft whitespace-nowrap">{e}</code>)}
+                          </div>
+                        </td>
+                        <td className={td}>
+                          <span className="block whitespace-nowrap text-ink-soft">{hook.sessionId ? namaSesi(hook.sessionId) : 'Semua nomor'}</span>
+                          <span className="block text-[10px] text-ink-muted whitespace-nowrap">
+                            {(hook.chatTypes && hook.chatTypes.length ? hook.chatTypes : ['private']).map((c) => JENIS_CHAT.find((j) => j.value === c)?.label ?? c).join(', ')}
                           </span>
-                        ) : (
-                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface-sunken text-ink-soft">semua sesi</span>
-                        )}
-                      </div>
-
-                      <code className="block mt-1.5 text-xs break-all">{hook.url}</code>
-
-                      <div className="flex gap-1.5 mt-1.5 flex-wrap">
-                        {hook.events.map((e) => (
-                          <span key={e} className="text-[11px] px-1.5 py-0.5 rounded bg-shell text-ink-soft">{e}</span>
-                        ))}
-                        {(hook.chatTypes || []).map((c) => (
-                          <span key={c} className="text-[11px] px-1.5 py-0.5 rounded bg-sea-wash text-sea-deep">{c}</span>
-                        ))}
-                        {/* Filter isi pesan ditampilkan menonjol: inilah yang menentukan
-                            apakah integrasi menerima semua pesan atau hanya sebagian. */}
-                        {hook.matchType && hook.matchValue ? (
-                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-honey-wash text-honey-deep border border-honey-line">
-                            {labelFilter(hook.matchType)}: <code className="font-mono">{hook.matchValue}</code>
+                          {hook.matchType && hook.matchValue ? (
+                            <span className="inline-block mt-0.5 max-w-[180px] truncate align-bottom text-[10px] px-1 rounded-sm bg-honey-wash text-honey-deep border border-honey-line/60" title={`${labelFilter(hook.matchType)}: ${hook.matchValue}`}>
+                              {labelFilter(hook.matchType)}: <code className="font-mono">{hook.matchValue}</code>
+                            </span>
+                          ) : (
+                            <span className="block text-[10px] text-ink-faint">semua pesan</span>
+                          )}
+                        </td>
+                        <td className={`${td} whitespace-nowrap`}>
+                          {gagal > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-clay font-semibold"><XCircle size={12} /> {gagal} gagal beruntun</span>
+                          ) : hook.lastSuccessAt ? (
+                            <span className="inline-flex items-center gap-1 text-pine"><CheckCircle2 size={12} /> Sehat</span>
+                          ) : (
+                            <span className="text-ink-muted">Belum ada kiriman</span>
+                          )}
+                          <span className="block text-[10px] text-ink-faint">sukses terakhir {fmtWaktu(hook.lastSuccessAt)}</span>
+                        </td>
+                        <td className={td} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={hook.status === 'active'}
+                            aria-label={`${hook.status === 'active' ? 'Nonaktifkan' : 'Aktifkan'} webhook ${hook.url}`}
+                            onClick={() => void ubahStatus(hook)}
+                            disabled={busy === hook.id}
+                            className="inline-flex items-center gap-2 disabled:opacity-50"
+                          >
+                            <span className={`relative w-8 h-[18px] rounded-full transition-colors ${hook.status === 'active' ? 'bg-pine' : 'bg-line-strong'}`}>
+                              <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white transition-all ${hook.status === 'active' ? 'left-[16px]' : 'left-[2px]'}`} />
+                            </span>
+                            <span className={`text-[11px] font-medium ${hook.status === 'active' ? 'text-pine' : 'text-ink-muted'}`}>{hook.status === 'active' ? 'Aktif' : 'Nonaktif'}</span>
+                          </button>
+                        </td>
+                        <td className={`${td} text-right whitespace-nowrap`} onClick={(e) => e.stopPropagation()}>
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void uji(hook)}
+                              disabled={busy === hook.id}
+                              title="Kirim payload uji"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line text-[11px] font-semibold text-ink-soft hover:text-ink hover:border-line-strong transition disabled:opacity-50"
+                            >
+                              {busy === hook.id ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} Uji
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => bukaRiwayat(hook)}
+                              aria-label={`Riwayat ${hook.url}`}
+                              title="Riwayat pengiriman"
+                              className="p-1.5 rounded-md border border-line text-ink-soft hover:text-ink hover:border-line-strong transition"
+                            >
+                              <History size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDetailId(hook.id)}
+                              aria-label={`Detail ${hook.url}`}
+                              title="Detail & tindakan lain"
+                              className="p-1.5 rounded-md border border-line text-ink-soft hover:text-ink hover:border-line-strong transition"
+                            >
+                              <ChevronRight size={14} />
+                            </button>
                           </span>
-                        ) : (
-                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface-sunken text-ink-soft">semua pesan</span>
-                        )}
-                      </div>
-
-                      <p className="text-[11px] text-ink-soft mt-1.5 break-words">
-                        secret <code>{hook.secret}</code>
-                        {hook.lastSuccessAt ? ` · sukses terakhir ${hook.lastSuccessAt}` : ' · belum pernah sukses'}
-                        {hook.failureCount ? ` · ${hook.failureCount} kegagalan beruntun` : ''}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1.5 sm:shrink-0">
-                      <button
-                        onClick={() => void uji(hook)}
-                        className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 h-9 rounded-md border border-line bg-surface text-sm hover:bg-surface-sunken transition disabled:opacity-50"
-                        disabled={busy === hook.id}
-                        title="Kirim payload uji"
-                        aria-label="Kirim payload uji"
-                      >
-                        {busy === hook.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                        <span className="hidden sm:inline">Uji</span>
-                      </button>
-                      <button
-                        onClick={() => bukaRiwayat(hook)}
-                        className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 h-9 rounded-md border border-line bg-surface text-sm hover:bg-surface-sunken transition"
-                        title="Lihat riwayat pengiriman"
-                        aria-label="Lihat riwayat pengiriman"
-                      >
-                        <History className="w-4 h-4" />
-                        <span className="hidden sm:inline">Riwayat</span>
-                      </button>
-                      <button onClick={() => bukaFormUbah(hook)} className="inline-flex items-center justify-center px-2.5 h-9 rounded-md border border-line bg-surface text-sm hover:bg-surface-sunken transition" title="Ubah webhook" aria-label="Ubah webhook">
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => setRotasiTarget(hook)}
-                        className="inline-flex items-center justify-center px-2.5 h-9 rounded-md border border-line bg-surface text-sm hover:bg-surface-sunken transition disabled:opacity-50"
-                        disabled={busy === hook.id}
-                        title="Ganti secret webhook"
-                        aria-label="Ganti secret webhook"
-                      >
-                        <KeyRound className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => void ubahStatus(hook)} className="inline-flex items-center justify-center px-2.5 h-9 rounded-md border border-line bg-surface text-sm hover:bg-surface-sunken transition disabled:opacity-50" disabled={busy === hook.id} title={hook.status === 'active' ? 'Nonaktifkan' : 'Aktifkan'} aria-label={hook.status === 'active' ? 'Nonaktifkan webhook' : 'Aktifkan webhook'}>
-                        <Power className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => setHapusTarget(hook)} className="inline-flex items-center justify-center px-2.5 h-9 rounded-md border border-line bg-surface text-red-600 hover:bg-clay-wash transition disabled:opacity-50" disabled={busy === hook.id} title="Hapus webhook" aria-label="Hapus webhook">
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
-        </>
+        </div>
+      )}
+
+      {/* Detail webhook: tindakan yang jarang dipakai (ubah, ganti secret,
+          hapus) dikumpulkan di sini supaya baris tabel tidak berisi enam ikon. */}
+      {detail && (
+        <Modal
+          open={!adaDialogLain}
+          onClose={() => setDetailId(null)}
+          title="Detail webhook"
+          description={<span className="font-mono break-all">{detail.url}</span>}
+          icon={<div className="p-2.5 rounded-md bg-sea-wash border border-sea-line/60 text-sea-deep"><Webhook className="w-5 h-5" /></div>}
+          size="xl"
+          footer={
+            <div className="flex items-center gap-2 w-full">
+              <button
+                type="button"
+                onClick={() => setHapusTarget(detail)}
+                className="mr-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-md border text-xs font-semibold bg-clay-wash/40 text-clay border-clay-line/50 hover:bg-clay-wash transition"
+              >
+                <Trash2 size={13} /> Hapus
+              </button>
+              <button type="button" onClick={() => setDetailId(null)} className="px-4 py-2 bg-surface-alt text-ink-soft rounded-md text-xs font-semibold">
+                Tutup
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-4 text-xs">
+            <dl className="divide-y divide-line/70 border border-line rounded-md">
+              {([
+                ['Status', detail.status === 'active' ? 'Aktif' : 'Nonaktif'],
+                ['Event', detail.events.join(', ')],
+                ['Nomor', detail.sessionId ? namaSesi(detail.sessionId) : 'Semua nomor'],
+                ['Jenis chat', (detail.chatTypes && detail.chatTypes.length ? detail.chatTypes : ['private']).map((c) => JENIS_CHAT.find((j) => j.value === c)?.label ?? c).join(', ')],
+                ['Filter isi', detail.matchType && detail.matchValue ? `${labelFilter(detail.matchType)}: ${detail.matchValue}` : 'Semua pesan'],
+                ['Secret', detail.secret],
+                ['Sukses terakhir', fmtWaktu(detail.lastSuccessAt)],
+                ['Gagal beruntun', String(detail.failureCount ?? 0)],
+                ['ID', detail.id],
+              ] as const).map(([k, v]) => (
+                <div key={k} className="flex items-start justify-between gap-3 px-3 py-2">
+                  <dt className="text-ink-muted shrink-0">{k}</dt>
+                  <dd className={`text-ink text-right min-w-0 break-all ${k === 'Secret' || k === 'ID' || k === 'Filter isi' ? 'font-mono text-[11px]' : ''}`}>{v}</dd>
+                </div>
+              ))}
+            </dl>
+            <div className="grid sm:grid-cols-2 gap-2">
+              {([
+                ['ubah', Pencil, 'Ubah', 'URL, event, cakupan, filter isi'],
+                ['uji', Send, 'Kirim uji', 'Payload contoh, tanpa masuk antrean'],
+                ['riwayat', History, 'Riwayat pengiriman', 'Status, HTTP, body yang dikirim'],
+                ['secret', KeyRound, 'Ganti secret', 'Secret lama langsung tidak berlaku'],
+              ] as const).map(([aksi, Ikon, judul, ket]) => (
+                <button
+                  key={aksi}
+                  type="button"
+                  onClick={() => tindakanDetail(aksi, detail)}
+                  disabled={busy === detail.id}
+                  className="flex items-start gap-3 p-3 rounded-md border border-line text-left hover:border-line-strong hover:bg-surface-alt/60 transition disabled:opacity-50"
+                >
+                  <Ikon size={15} className={`shrink-0 mt-0.5 ${judul === 'Ganti secret' ? 'text-honey-deep' : 'text-sea'}`} />
+                  <span className="min-w-0">
+                    <span className="block font-semibold text-ink">{judul}</span>
+                    <span className="block text-[11px] text-ink-muted">{ket}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </Modal>
       )}
 
       {tab === 'riwayat' && (
@@ -597,7 +717,7 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
                 <span className="truncate">Riwayat pengiriman</span>
               </h3>
               <p className="text-[11px] text-ink-faint mt-0.5 leading-relaxed">
-                Satu baris per percobaan kirim. Body yang sudah lewat masa simpan dikosongkan.
+                Satu baris per event; kolom Percobaan menghitung berapa kali dikirim. Body yang lewat masa simpan dikosongkan.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -640,9 +760,9 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
               diletakkan paling kiri karena itu yang dicari lebih dulu saat
               menelusuri kegagalan.
             */
-            <div className="overflow-x-auto">
+            <div className="relative overflow-x-auto overscroll-x-contain">
               <table className="w-full text-left text-xs min-w-[720px]">
-                <thead className="bg-surface-sunken text-ink-muted uppercase tracking-wider text-[11px]">
+                <thead className="bg-surface-sunken text-ink-muted text-[11px] whitespace-nowrap border-b border-line">
                   <tr>
                     <th className="px-4 py-3">Waktu</th>
                     <th className="px-4 py-3">Status</th>
@@ -656,9 +776,9 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
                 <tbody className="divide-y divide-line/70">
                   {deliveries.map((d) => (
                     <tr key={d.id}>
-                      <td className="px-4 py-3 whitespace-nowrap text-ink-muted">{d.createdAt}</td>
-                      <td className="px-4 py-3">
-                        <span className="inline-flex items-center gap-1">{statusIkon(d.status)} {d.status}</span>
+                      <td className="px-4 py-3 whitespace-nowrap text-ink-muted" title={d.createdAt + ' UTC'}>{fmtWaktu(d.createdAt)}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">{statusIkon(d.status)} {LABEL_STATUS[d.status] ?? d.status}</span>
                       </td>
                       <td className="px-4 py-3"><code>{d.event}</code></td>
                       <td className="px-4 py-3">{d.lastStatusCode ?? '-'}</td>
@@ -672,7 +792,7 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
                           payload
                         </button>
                       </td>
-                      <td className="px-4 py-3 text-red-600 max-w-[280px]">
+                      <td className="px-4 py-3 text-clay max-w-[280px]">
                         <span className="block truncate" title={d.lastError || ''}>{d.lastError || '-'}</span>
                         <span className="text-xs">{tombolUlangi(d)}</span>
                       </td>
@@ -692,7 +812,7 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
         title={editId ? 'Ubah webhook' : 'Tambah webhook'}
         description={
           editId
-            ? 'Secret tidak berubah. Gunakan tombol kunci untuk menggantinya.'
+            ? 'Secret tidak berubah. Ganti lewat dialog detail bila perlu.'
             : 'Secret baru ditampilkan sekali setelah webhook dibuat.'
         }
         icon={<div className="p-2.5 rounded-md bg-sea-wash border border-sea-line/60 text-sea-deep"><Webhook className="w-5 h-5" /></div>}
@@ -886,7 +1006,7 @@ export const WebhooksPage: React.FC<Props> = ({ showToast }) => {
         title="Body yang dikirim"
         description={
           payloadLihat
-            ? `${payloadLihat.event} · percobaan ${payloadLihat.attempts} · ${payloadLihat.createdAt}`
+            ? `${payloadLihat.event} · percobaan ${payloadLihat.attempts} · ${fmtWaktu(payloadLihat.createdAt)}`
             : undefined
         }
         size="xl"

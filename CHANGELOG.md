@@ -5,6 +5,58 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — chatbot pakai template, audit chatbot & webhook, tata ulang halaman
+
+### Added
+
+- Aturan chatbot bisa membalas **teks, media, atau lokasi** lewat `replyMessage`
+  (`{type:'text'|'media'|'location', …}`). Kolom baru `chatbot_flows.reply_message`,
+  `template_id`, `template_title` (ditambahkan otomatis saat start).
+- Balasan dari **template wa-broadcast-dashboard**: aturan menyimpan salinan isi template
+  beserta `templateId`. Endpoint sinkron untuk dashboard:
+  `PUT /api/v1/chatbot/templates/:templateId` (perbarui salinan) dan
+  `DELETE /api/v1/chatbot/templates/:templateId` (nonaktifkan aturan yang memakainya).
+- `{{nama}}`/`{{name}}`, `{{phone}}`/`{{nomor}}`, dan spintax `{a|b}` di balasan bot diisi per
+  pengirim. Variabel lain dihapus (bukan dikirim mentah).
+- `POST /api/v1/chatbot/sessions/resume`: aktifkan bot lagi untuk kontak yang dijeda operator;
+  tombol "Aktifkan bot lagi" di tab Percakapan panel.
+- `/chatbot/test` mengembalikan `replyMessage`, `flowName`, `ulang`.
+
+### Changed
+
+- Halaman **Chatbot** panel ditata ulang: kepala halaman + ringkasan, tab Aturan / Simulasi /
+  Percakapan / Opt-out, tabel aturan berurutan seperti gateway memeriksanya (sakelar status
+  langsung di baris), simulasi percakapan yang membawa posisi menu, form dengan pilihan
+  Teks/Media/Lokasi; aturan dari template tampil read-only dengan tombol "Lepas dari template".
+- Halaman **Webhooks** panel: tabel Endpoint · Event · Cakupan · Kesehatan · Status dengan
+  tombol Uji/Riwayat; Ubah, Kirim uji, Ganti secret, dan Hapus di dialog detail. Waktu tampil
+  dalam jam lokal (sebelumnya UTC mentah dari SQLite, selisih 7 jam).
+- Halaman **Users** panel: kepala halaman + statistik, chip filter, tabel yang lebih ringkas,
+  dialog detail.
+- Worker webhook adil per webhook: maks. 5 kiriman per webhook per putaran, webhook dikirim
+  paralel. Endpoint lambat/mati tidak lagi menahan webhook lain.
+- Jeda balas ulang (`cooldownSeconds`) dihitung per aturan, hanya saat aturan memulai
+  percakapan; jawaban menu tidak lagi terblokir.
+- Posisi alur kedaluwarsa setelah 2 jam; jawaban tak dikenali di sebuah langkah diulang maks.
+  2 kali lalu alur dilepas.
+
+### Fixed
+
+- `replyMediaUrl` tidak pernah dikirim: aturan dengan gambar hanya mengirim teks.
+- "batal" dianggap opt-out permanen; kini hanya STOP/BERHENTI/UNSUB.
+- `PATCH /chatbot/flows/:id` tanpa validasi: bisa menghasilkan aturan aktif tanpa balasan atau
+  regex tidak valid.
+- Balasan manual berupa media/lokasi tidak menjeda bot (hanya teks).
+- Teks riwayat webhook menyebut "satu baris per percobaan"; yang benar satu baris per event.
+
+### Catatan
+
+- Pengiriman non-batch apa pun lewat API (termasuk integrasi) menjeda bot 24 jam untuk kontak
+  itu. Perilaku lama, kini terdokumentasi; pakai `batchId` untuk kiriman otomatis yang tidak
+  boleh menjeda bot.
+- Deploy wa-api lebih dulu daripada dashboard: dashboard memanggil endpoint sinkron yang baru.
+
+---
 ## [Unreleased] — tabel Proteksi Anti-Ban di Live Monitor
 
 ### Changed

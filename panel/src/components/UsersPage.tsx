@@ -28,7 +28,7 @@ import {
  ExternalLink,
  X,
  Sliders,
- Phone
+ ChevronRight
  } from 'lucide-react';
 import {
  apiGetUsers,
@@ -44,6 +44,7 @@ import {
 } from '../api';
 import { susunBarisWaktu, JamStatus } from '../lib/messageStatus';
 import { salinTeks } from '../lib/salin';
+import { Modal } from './ui/Modal';
 
 interface UserItem {
  id: string;
@@ -107,6 +108,183 @@ const LABEL_STATUS_PESAN: Record<string, string> = {
  */
 const STATUS_TIDAK_SUKSES = new Set(['failed', 'invalid_number', 'not_registered', 'cancelled']);
 
+// ---------------------------------------------------------------- tabel ---
+
+type FilterUser = 'semua' | 'admin' | 'subscription' | 'user' | 'suspended' | 'kuota';
+
+const FILTER_USER: { id: FilterUser; label: string }[] = [
+  { id: 'semua', label: 'Semua' },
+  { id: 'admin', label: 'Admin' },
+  { id: 'subscription', label: 'Subscription' },
+  { id: 'user', label: 'User Free' },
+  { id: 'suspended', label: 'Suspended' },
+  { id: 'kuota', label: 'Kuota ≥80%' },
+];
+
+const LABEL_PERIODE: Record<'daily' | 'weekly' | 'monthly', string> = {
+  daily: 'hari',
+  weekly: 'minggu',
+  monthly: 'bulan',
+};
+
+/** Batas persentase kuota yang ditandai "hampir habis" di tabel dan filter. */
+const AMBANG_KUOTA = 80;
+
+interface InfoKuota {
+  used: number;
+  limit: number;
+  period: 'daily' | 'weekly' | 'monthly';
+  pct: number;
+  habis: boolean;
+  hampirHabis: boolean;
+  reset: string | null;
+}
+
+/** Pemakaian kuota periode berjalan. Admin tidak dibatasi, jadi tidak pernah habis. */
+const infoKuota = (u: UserItem): InfoKuota => {
+  const used = u.usedInPeriod ?? u.usedThisWeek ?? 0;
+  const limit = u.quotaLimit ?? u.quotaPerWeek ?? 100;
+  const period = u.quotaPeriod || 'weekly';
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 100;
+  const dibatasi = u.role !== 'admin';
+  const tglReset = u.quotaResetAt ? new Date(u.quotaResetAt) : null;
+  return {
+    used,
+    limit,
+    period,
+    pct,
+    habis: dibatasi && used >= limit,
+    hampirHabis: dibatasi && pct >= AMBANG_KUOTA,
+    reset: tglReset && !Number.isNaN(tglReset.getTime())
+      ? tglReset.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' })
+      : null,
+  };
+};
+
+const AvatarUser: React.FC<{ u: UserItem; besar?: boolean }> = ({ u, besar }) => {
+  const ukuran = besar ? 'w-10 h-10 text-sm' : 'w-8 h-8 text-xs';
+  if (u.avatarUrl) {
+    return <img src={u.avatarUrl} alt="" className={`${ukuran} shrink-0 rounded-sm border border-line-strong object-cover`} />;
+  }
+  return (
+    <div
+      aria-hidden="true"
+      className={`${ukuran} shrink-0 rounded-sm flex items-center justify-center font-bold ${
+        u.role === 'admin' ? 'bg-sea/20 text-sea-deep border border-sea-line/40' : 'bg-surface-alt text-ink-soft border border-line-strong/50'
+      }`}
+    >
+      {u.name ? u.name.charAt(0).toUpperCase() : 'U'}
+    </div>
+  );
+};
+
+const RoleBadge: React.FC<{ role: UserItem['role'] }> = ({ role }) => {
+  const dasar = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[11px] font-semibold whitespace-nowrap';
+  if (role === 'admin') {
+    return <span className={`${dasar} bg-sea/15 text-sea-deep border-sea-line/30`}><ShieldCheck size={11} /> Admin</span>;
+  }
+  if (role === 'subscription') {
+    return <span className={`${dasar} bg-honey/15 text-honey-deep border-honey-line/30`}><Sparkles size={11} /> Subscription</span>;
+  }
+  return <span className={`${dasar} bg-surface-alt text-ink-soft border-line-strong font-medium`}><Users size={11} /> User Free</span>;
+};
+
+const StatusBadgeUser: React.FC<{ status: UserItem['status'] }> = ({ status }) => (
+  <span
+    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[11px] font-medium whitespace-nowrap ${
+      status === 'active' ? 'bg-pine-wash text-pine border-pine-line/60' : 'bg-clay-wash text-clay border-clay-line/60'
+    }`}
+  >
+    {status === 'active' ? <><CheckCircle2 size={11} /> Aktif</> : <><XCircle size={11} /> Suspended</>}
+  </span>
+);
+
+const BilahKuota: React.FC<{ k: InfoKuota; className?: string }> = ({ k, className = '' }) => (
+  <div
+    className={`w-full h-1.5 bg-surface-alt rounded-sm overflow-hidden ${className}`}
+    role="progressbar"
+    aria-valuenow={k.pct}
+    aria-valuemin={0}
+    aria-valuemax={100}
+    aria-label="Pemakaian kuota"
+  >
+    <div
+      className={`h-full rounded-sm transition-all ${k.habis ? 'bg-clay' : k.hampirHabis ? 'bg-honey' : 'bg-sea'}`}
+      style={{ width: `${k.pct}%` }}
+    />
+  </div>
+);
+
+/**
+ * Status PIN dan link Blast Dashboard dalam teks, bukan sekadar warna ikon:
+ * sebelumnya admin harus menebak arti ikon kuning vs abu-abu di kolom aksi.
+ */
+const AksesBlast: React.FC<{ u: UserItem }> = ({ u }) => {
+  const chip = (ok: boolean, label: string, judul: string) => (
+    <span
+      title={judul}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] font-medium ${
+        ok ? 'bg-pine-wash text-pine border-pine-line/60' : 'bg-surface-sunken text-ink-faint border-line'
+      }`}
+    >
+      {ok ? <Check size={10} /> : <X size={10} />} {label}
+    </span>
+  );
+  return (
+    <span className="inline-flex items-center gap-1">
+      {u.role !== 'admin' &&
+        chip(!!u.hasBlastPin, 'PIN', u.hasBlastPin ? 'PIN Blast terpasang' : 'PIN Blast belum dipasang')}
+      {chip(!!u.hasBlastToken, 'Link', u.hasBlastToken ? 'Link akses Blast sudah dibuat' : 'Link akses Blast belum dibuat')}
+    </span>
+  );
+};
+
+const BarisDetail: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
+  <div className="flex items-center justify-between gap-3 px-3 py-2">
+    <dt className="text-ink-muted shrink-0">{label}</dt>
+    <dd className="text-ink text-right min-w-0 break-all">{children}</dd>
+  </div>
+);
+
+const TombolSalin: React.FC<{ teks: string; label: string }> = ({ teks, label }) => {
+  const [tersalin, setTersalin] = useState(false);
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={async () => {
+        if (!(await salinTeks(teks))) return;
+        setTersalin(true);
+        setTimeout(() => setTersalin(false), 1500);
+      }}
+      className="p-1 rounded-sm text-ink-muted hover:text-ink hover:bg-surface-alt transition"
+    >
+      {tersalin ? <Check size={12} className="text-pine" /> : <Copy size={12} />}
+    </button>
+  );
+};
+
+const TombolTindakan: React.FC<{
+  ikon: React.ReactNode;
+  judul: string;
+  ket: string;
+  nada?: 'honey';
+  onClick: () => void;
+}> = ({ ikon, judul, ket, nada, onClick }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="flex items-start gap-3 p-3 rounded-md border border-line text-left hover:border-line-strong hover:bg-surface-alt/60 transition"
+  >
+    <span className={`shrink-0 mt-0.5 ${nada === 'honey' ? 'text-honey-deep' : 'text-sea'}`}>{ikon}</span>
+    <span className="min-w-0">
+      <span className="block text-xs font-semibold text-ink">{judul}</span>
+      <span className="block text-[11px] text-ink-muted">{ket}</span>
+    </span>
+  </button>
+);
+
 interface UsersPageProps {
  onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -115,7 +293,9 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  const [users, setUsers] = useState<UserItem[]>([]);
  const [loading, setLoading] = useState(true);
  const [searchQuery, setSearchQuery] = useState('');
- const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'subscription' | 'user'>('all');
+ const [filter, setFilter] = useState<FilterUser>('semua');
+ // Pengguna yang dialog detailnya terbuka.
+ const [detailId, setDetailId] = useState<string | null>(null);
 
  // Modal State
  const [showCreateModal, setShowCreateModal] = useState(false);
@@ -369,6 +549,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  try {
  await apiDeleteUser(u.id);
  notify(`Pengguna ${u.name} berhasil dihapus`, 'success');
+ setDetailId((id) => (id === u.id ? null : id));
  fetchUsers();
  } catch (err: any) {
  notify(err.message || 'Gagal menghapus pengguna', 'error');
@@ -377,28 +558,67 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
  });
  };
 
- // Helper Quota Format
- const getPeriodLabel = (p?: string) => {
- if (p === 'daily') return 'Hari';
- if (p === 'monthly') return 'Bulan';
- return 'Minggu';
+ // Buka dialog-dialog lama. Dipakai dari baris tabel maupun dialog detail.
+ const bukaEdit = (u: UserItem) => {
+   setSelectedUser(u);
+   setEditForm({
+     name: u.name,
+     phone: u.phone || '',
+     role: u.role,
+     status: u.status,
+     quotaPeriod: u.quotaPeriod || 'weekly',
+     quotaLimit: u.quotaLimit ?? u.quotaPerWeek ?? 100,
+   });
+   setShowEditModal(true);
+ };
+ const bukaResetPassword = (u: UserItem) => {
+   setSelectedUser(u);
+   setNewPassword('');
+   setShowResetModal(true);
+ };
+ const bukaResetPin = (u: UserItem) => {
+   setSelectedUser(u);
+   setNewPin('');
+   setShowResetPinModal(true);
  };
 
- // Filter
- const filteredUsers = users.filter((u) => {
- const matchQuery =
- u.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
- u.email.toLowerCase().includes(searchQuery.toLowerCase()) ||
- u.id.toLowerCase().includes(searchQuery.toLowerCase());
- const matchRole = roleFilter === 'all' || u.role === roleFilter;
- return matchQuery && matchRole;
- });
+ // Hitungan per filter: chip sekaligus berfungsi sebagai ringkasan.
+ const hitung: Record<FilterUser, number> = {
+   semua: users.length,
+   admin: users.filter((u) => u.role === 'admin').length,
+   subscription: users.filter((u) => u.role === 'subscription').length,
+   user: users.filter((u) => u.role === 'user').length,
+   suspended: users.filter((u) => u.status === 'suspended').length,
+   kuota: users.filter((u) => infoKuota(u).hampirHabis).length,
+ };
 
- // Metrik Ringkas
- const totalUsers = users.length;
- const googleUsers = users.filter((u) => u.authProvider === 'google').length;
+ const kataCari = searchQuery.trim().toLowerCase();
+ const filteredUsers = users.filter((u) => {
+   const cocokCari =
+     !kataCari ||
+     u.name.toLowerCase().includes(kataCari) ||
+     u.email.toLowerCase().includes(kataCari) ||
+     u.id.toLowerCase().includes(kataCari) ||
+     (u.phone ?? '').includes(kataCari);
+   if (!cocokCari) return false;
+   if (filter === 'semua') return true;
+   if (filter === 'suspended') return u.status === 'suspended';
+   if (filter === 'kuota') return infoKuota(u).hampirHabis;
+   return u.role === filter;
+ });
+ const adaFilter = filter !== 'semua' || kataCari !== '';
+
  const activeUsers = users.filter((u) => u.status === 'active').length;
- const totalWeeklySent = users.reduce((acc, u) => acc + (u.usedInPeriod ?? u.usedThisWeek ?? 0), 0);
+ const googleUsers = users.filter((u) => u.authProvider === 'google').length;
+ const totalTerpakai = users.reduce((acc, u) => acc + (u.usedInPeriod ?? u.usedThisWeek ?? 0), 0);
+
+ // Detail dibaca dari daftar terbaru supaya ikut berubah setelah edit/rotasi.
+ const detail = detailId ? users.find((u) => u.id === detailId) ?? null : null;
+ // Dialog detail disembunyikan sementara selama dialog lain terbuka, supaya
+ // Escape/klik latar tidak menutup dua dialog sekaligus.
+ const adaDialogLain =
+   showCreateModal || showEditModal || showResetModal || showResetPinModal ||
+   showBlastLinkModal || showLogsModal || confirmModal.isOpen;
 
  /**
   * Rincian waktu per tahap untuk pesan yang sedang dibuka di modal.
@@ -411,350 +631,348 @@ export const UsersPage: React.FC<UsersPageProps> = ({ onNotify }) => {
   */
  const barisWaktuPesan = selectedMsg ? susunBarisWaktu(selectedMsg.statusTimes) : [];
 
- return (
- <div className="space-y-5 sm:space-y-6">
- {/* Header & Metrics Cards */}
- <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
- <div className="bg-surface/80 border border-line rounded-md p-3.5 sm:p-4 flex items-center justify-between">
- <div>
- <p className="text-[11px] sm:text-xs font-medium text-ink-muted">Total Pengguna</p>
- <p className="text-xl sm:text-2xl font-bold text-ink mt-0.5 sm:mt-1">{totalUsers}</p>
- </div>
- <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-lg bg-info/10 border border-info/20 flex items-center justify-center text-sea">
- <Users size={18} className="sm:w-5 sm:h-5" />
- </div>
- </div>
-
- <div className="bg-surface/80 border border-line rounded-md p-3.5 sm:p-4 flex items-center justify-between">
- <div>
- <p className="text-[11px] sm:text-xs font-medium text-ink-muted">Google SSO</p>
- <p className="text-xl sm:text-2xl font-bold text-ink mt-0.5 sm:mt-1">{googleUsers}</p>
- </div>
- <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-lg bg-sea/10 border border-sea-line/20 flex items-center justify-center text-sea">
- <Globe size={18} className="sm:w-5 sm:h-5" />
- </div>
- </div>
-
- <div className="bg-surface/80 border border-line rounded-md p-3.5 sm:p-4 flex items-center justify-between">
- <div>
- <p className="text-[11px] sm:text-xs font-medium text-ink-muted">Pengguna Aktif</p>
- <p className="text-xl sm:text-2xl font-bold text-pine mt-0.5 sm:mt-1">
- {activeUsers} <span className="text-xs text-ink-muted font-normal">/ {totalUsers}</span>
- </p>
- </div>
- <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-lg bg-pine-soft/10 border border-pine/20 flex items-center justify-center text-pine">
- <CheckCircle2 size={18} className="sm:w-5 sm:h-5" />
- </div>
- </div>
-
- <div className="bg-surface/80 border border-line rounded-md p-3.5 sm:p-4 flex items-center justify-between">
- <div>
- <p className="text-[11px] sm:text-xs font-medium text-ink-muted">Pesan Periode Aktif</p>
- <p className="text-xl sm:text-2xl font-bold text-honey mt-0.5 sm:mt-1">{totalWeeklySent}</p>
- </div>
- <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-lg bg-honey/10 border border-honey-line/20 flex items-center justify-center text-honey">
- <MessageSquare size={18} className="sm:w-5 sm:h-5" />
- </div>
- </div>
- </div>
-
- {/* Action Bar & Responsive Search */}
- <div className="bg-surface/80 border border-line rounded-md p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-4">
- <div className="flex items-center gap-2.5 flex-1">
- <div className="relative flex-1 sm:max-w-xs">
- <input
- type="text"
- placeholder="Cari nama, email, ID..."
- value={searchQuery}
- onChange={(e) => setSearchQuery(e.target.value)}
- className="w-full bg-surface-sunken border border-line rounded-lg px-3 py-2 pl-9 text-xs sm:text-sm text-ink placeholder-slate-500 focus:outline-none focus:border-sea-line transition-colors"
- />
- <Search size={14} className="absolute left-3 top-2.5 sm:top-3 text-ink-faint" />
- </div>
-
- <select
- value={roleFilter}
- onChange={(e: any) => setRoleFilter(e.target.value)}
- className="bg-surface-sunken border border-line rounded-lg px-3 py-2 text-xs sm:text-sm text-ink-soft focus:outline-none focus:border-sea-line"
- >
- <option value="all">Semua Role</option>
- <option value="admin">Super Admin</option>
- <option value="subscription">Subscription</option>
- <option value="user">User Free</option>
- </select>
- </div>
-
- <div className="flex items-center gap-2 justify-end">
- <button
- onClick={fetchUsers}
- className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-ink-soft hover:text-ink bg-surface-alt/80 hover:bg-surface-alt rounded-lg border border-line-strong/60 transition-colors"
- >
- <RefreshCw size={13} />
- <span>Refresh</span>
- </button>
- <button
- onClick={() => setShowCreateModal(true)}
- className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-surface bg-sea hover:bg-sea rounded-lg transition-colors"
- >
- <UserPlus size={14} />
- <span>Tambah User</span>
- </button>
- </div>
- </div>
-
- {/* TABEL PENGGUNA (RESPONSIF MOBILE DENGAN HORIZONTAL SCROLL) */}
- <div className="bg-surface/80 border border-line rounded-md overflow-hidden">
- <div className="overflow-x-auto">
- <table className="w-full text-left text-xs text-ink-soft min-w-[760px]">
- <thead className="bg-surface-sunken/60 uppercase tracking-wider text-ink-muted border-b border-line font-semibold text-[11px]">
- <tr>
- <th className="py-3 px-4">Pengguna</th>
- <th className="py-3 px-4">Role</th>
- <th className="py-3 px-4">Limit & Kuota Dinamis</th>
- <th className="py-3 px-4">Status</th>
- <th className="py-3 px-4 text-right">Aksi</th>
- </tr>
- </thead>
- <tbody className="divide-y divide-line/60">
- {loading ? (
- <tr>
- <td colSpan={5} className="py-12 text-center text-ink-faint text-xs">
- Memuat data pengguna...
- </td>
- </tr>
- ) : filteredUsers.length === 0 ? (
- <tr>
- <td colSpan={5} className="py-12 text-center text-ink-faint text-xs">
- Tidak ada pengguna yang sesuai pencarian.
- </td>
- </tr>
- ) : (
- filteredUsers.map((u) => {
- const used = u.usedInPeriod ?? u.usedThisWeek ?? 0;
- const limit = u.quotaLimit ?? u.quotaPerWeek ?? 100;
- const period = u.quotaPeriod || 'weekly';
- const pct = Math.min(100, Math.round((used / limit) * 100));
- const isOverQuota = used >= limit && u.role !== 'admin';
- const resetFormatted = u.quotaResetAt
- ? new Date(u.quotaResetAt).toLocaleDateString('id-ID', { day: 'numeric', month: 'short' })
- : '-';
+ const th = 'px-2.5 py-2.5 font-semibold';
+ const td = 'px-2.5 py-2.5 align-middle whitespace-nowrap';
 
  return (
- <tr key={u.id} className="hover:bg-surface-alt/30 transition-colors">
- {/* Pengguna Info */}
- <td className="py-3.5 px-4">
- <div className="flex items-center gap-3">
- {u.avatarUrl ? (
- <img src={u.avatarUrl} alt={u.name} className="w-8 h-8 rounded-sm border border-line-strong object-cover" />
- ) : (
- <div
- className={`w-8 h-8 rounded-sm flex items-center justify-center font-bold text-xs ${
- u.role === 'admin'
- ? 'bg-sea/30 text-sea-deep border border-info/40'
- : 'bg-surface-alt/50 text-ink-soft border border-line-strong/40'
- }`}
- >
- {u.name ? u.name.charAt(0).toUpperCase() : 'U'}
- </div>
- )}
- <div>
- <div className="flex items-center gap-1.5">
- <span className="font-semibold text-ink">{u.name}</span>
- {u.authProvider === 'google' && (
- <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-sea/10 text-sea border border-sea-line/20 font-medium">
- <Globe size={10} /> Google
- </span>
- )}
- </div>
- <p className="text-[11px] text-ink-muted">{u.email}</p>
- {u.phone && (
-   <p className="text-[10px] text-ink-faint font-mono flex items-center gap-1">
-     <Phone size={9} />
-     {u.phone}
-   </p>
- )}
- <p className="text-[10px] font-mono text-ink-faint">ID: {u.id}</p>
- </div>
- </div>
- </td>
+ <div className="space-y-6">
+   {/* Kepala halaman: pola yang sama dengan Sessions, Webhook, API Logs. */}
+   <div className="bg-surface border border-line rounded-md">
+     <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+       <div className="flex items-center gap-3 min-w-0">
+         <div className="w-10 h-10 rounded-md bg-sea/10 text-sea border border-sea-line/40 flex items-center justify-center shrink-0">
+           <Users className="w-5 h-5" />
+         </div>
+         <div className="min-w-0">
+           <h2 className="text-base font-bold text-ink">Pengguna & API Key</h2>
+           <p className="text-xs text-ink-muted">
+             Akun yang boleh memakai gateway. Klik baris untuk melihat detail, mengatur kuota, atau mengelola akses.
+           </p>
+         </div>
+       </div>
+       <div className="flex items-center gap-2 sm:shrink-0">
+         <button
+           type="button"
+           onClick={fetchUsers}
+           disabled={loading}
+           className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-ink-soft bg-surface-sunken hover:bg-surface-alt rounded-md border border-line transition disabled:opacity-50"
+         >
+           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+           <span>{loading ? 'Memuat…' : 'Muat ulang'}</span>
+         </button>
+         <button
+           type="button"
+           onClick={() => setShowCreateModal(true)}
+           className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-surface bg-sea hover:bg-sea-deep rounded-md transition"
+         >
+           <UserPlus className="w-3.5 h-3.5" />
+           <span>Tambah User</span>
+         </button>
+       </div>
+     </div>
+     {/* Ringkasan singkat; jumlah per role ada di chip filter di bawah. */}
+     <dl className="grid grid-cols-3 border-t border-line divide-x divide-line text-center sm:text-left">
+       <div className="px-3 sm:px-5 py-2.5">
+         <dt className="text-[11px] text-ink-muted">Aktif</dt>
+         <dd className="text-sm font-bold text-ink tabular-nums">
+           {activeUsers}<span className="text-xs font-normal text-ink-muted"> / {users.length}</span>
+         </dd>
+       </div>
+       <div className="px-3 sm:px-5 py-2.5">
+         <dt className="text-[11px] text-ink-muted">Login Google</dt>
+         <dd className="text-sm font-bold text-ink tabular-nums">{googleUsers}</dd>
+       </div>
+       <div className="px-3 sm:px-5 py-2.5">
+         <dt className="text-[11px] text-ink-muted"><span className="sm:hidden">Pesan terpakai</span><span className="hidden sm:inline">Pesan terpakai periode ini</span></dt>
+         <dd className="text-sm font-bold text-ink tabular-nums">{totalTerpakai.toLocaleString('id-ID')}</dd>
+       </div>
+     </dl>
+   </div>
 
- {/* Role */}
- <td className="py-3.5 px-4">
- {u.role === 'admin' ? (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-[11px] font-semibold bg-sea/15 text-sea-deep border border-sea-line/30">
- <ShieldCheck size={11} /> Admin
- </span>
- ) : u.role === 'subscription' ? (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-[11px] font-semibold bg-honey/15 text-honey-deep border border-honey-line/30">
- <Sparkles size={11} /> Subscription
- </span>
- ) : (
- <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-[11px] font-medium bg-surface-alt text-ink-soft border border-line-strong">
- <Users size={11} /> User Free
- </span>
- )}
- </td>
+   {/* Tabel */}
+   <div className="bg-surface border border-line rounded-md overflow-hidden">
+     <div className="p-3 sm:p-4 border-b border-line space-y-3">
+       <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain -mx-1 px-1 pb-0.5" role="group" aria-label="Filter pengguna">
+         {FILTER_USER.map((f) => {
+           const aktif = filter === f.id;
+           const peringatan = (f.id === 'suspended' || f.id === 'kuota') && hitung[f.id] > 0;
+           return (
+             <button
+               key={f.id}
+               type="button"
+               aria-pressed={aktif}
+               onClick={() => setFilter(f.id)}
+               className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-semibold transition ${
+                 aktif ? 'bg-ink text-surface border-ink' : 'bg-surface-sunken text-ink-soft border-line hover:border-line-strong'
+               }`}
+             >
+               {f.label}
+               <span
+                 className={`min-w-5 px-1 rounded-sm text-[10px] font-mono tabular-nums text-center ${
+                   aktif ? 'bg-surface/20' : peringatan ? 'bg-clay-wash text-clay' : 'bg-surface-alt text-ink-muted'
+                 }`}
+               >
+                 {hitung[f.id]}
+               </span>
+             </button>
+           );
+         })}
+       </div>
+       <label className="relative block">
+         <span className="sr-only">Cari pengguna</span>
+         <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+         <input
+           type="search"
+           value={searchQuery}
+           onChange={(e) => setSearchQuery(e.target.value)}
+           placeholder="Cari nama, email, nomor, atau ID…"
+           className="w-full sm:max-w-md bg-surface-sunken border border-line rounded-md pl-8 pr-3 py-2 text-xs text-ink focus:outline-none focus:border-sea-line"
+         />
+       </label>
+     </div>
 
- {/* Limit & Kuota Dinamis */}
- <td className="py-3.5 px-4 min-w-[200px]">
- {u.role === 'admin' ? (
- <div className="text-xs text-ink-muted">
- <span className="text-pine font-semibold">Unlimited</span> (Bebas Kuota)
- </div>
- ) : (
- <div className="space-y-1.5">
- <div className="flex items-center justify-between text-xs">
- <span className={`font-semibold ${isOverQuota ? 'text-clay' : 'text-ink-soft'}`}>
- {used} / {limit}{' '}
- <span className="text-[10px] text-ink-muted font-normal">
- pesan/{getPeriodLabel(period).toLowerCase()}
- </span>
- </span>
- <span className="text-[10px] text-ink-muted flex items-center gap-1">
- <Clock size={10} /> Reset: {resetFormatted}
- </span>
- </div>
- <div className="w-full h-1.5 bg-surface-alt rounded-sm overflow-hidden">
- <div
- className={`h-full rounded-sm transition-all ${
- isOverQuota ? 'bg-clay' : pct > 80 ? 'bg-honey' : 'bg-sea'
- }`}
- style={{ width: `${pct}%` }}
- />
- </div>
- </div>
- )}
- </td>
+     {loading && users.length === 0 ? (
+       <div className="p-4 space-y-2" aria-busy="true" aria-label="Memuat daftar pengguna">
+         {[0, 1, 2, 3].map((i) => <div key={i} className="h-11 rounded-md bg-surface-alt/60 animate-pulse" />)}
+       </div>
+     ) : filteredUsers.length === 0 ? (
+       <div className="p-10 text-center">
+         <p className="text-sm font-semibold text-ink-soft">{users.length === 0 ? 'Belum ada pengguna' : 'Tidak ada pengguna yang cocok'}</p>
+         <p className="text-xs text-ink-faint mt-1">{users.length === 0 ? 'Tambahkan akun pertama lewat tombol Tambah User.' : 'Ubah kata kunci atau filter.'}</p>
+         {adaFilter && users.length > 0 && (
+           <button
+             type="button"
+             onClick={() => { setSearchQuery(''); setFilter('semua'); }}
+             className="mt-3 text-xs font-semibold text-sea underline"
+           >
+             Tampilkan semua pengguna
+           </button>
+         )}
+       </div>
+     ) : (
+       <div className="relative overflow-x-auto overscroll-x-contain">
+         {/* `relative`: span sr-only (absolute) di kepala tabel harus ikut terpotong
+             wadah gulir; tanpa ini ia melebarkan halaman di HP. */}
+         <table className="w-full text-left text-xs min-w-[820px]">
+           <thead className="bg-surface-sunken text-ink-muted text-[11px] whitespace-nowrap border-b border-line">
+             <tr>
+               <th className={`${th} sticky left-0 z-10 bg-surface-sunken`}>Pengguna</th>
+               <th className={th}>Role</th>
+               <th className={th}>Telepon</th>
+               <th className={th}>Kuota periode ini</th>
+               <th className={th}>Akses Blast</th>
+               <th className={th}>Status</th>
+               <th className={`${th} text-right`}><span className="sr-only">Aksi</span></th>
+             </tr>
+           </thead>
+           <tbody className="divide-y divide-line/70">
+             {filteredUsers.map((u) => {
+               const k = infoKuota(u);
+               const diriSendiri = u.id === currentUser?.id;
+               return (
+                 <tr key={u.id} onClick={() => setDetailId(u.id)} className="group cursor-pointer transition-colors hover:bg-surface-alt">
+                   {/* Kolom identitas menempel saat tabel digeser di layar sempit. */}
+                   <td className={`${td} sticky left-0 z-[1] bg-surface group-hover:bg-surface-alt transition-colors shadow-[4px_0_6px_-4px_rgba(0,0,0,0.18)] md:shadow-none`}>
+                     <div className="flex items-center gap-2.5">
+                       <AvatarUser u={u} />
+                       <div className="min-w-0">
+                         <div className="flex items-center gap-1.5">
+                           <span className="block max-w-[120px] sm:max-w-[180px] truncate font-semibold text-ink" title={u.name}>{u.name}</span>
+                           {u.authProvider === 'google' && (
+                             <Globe size={11} className="shrink-0 text-sea" aria-label="Login Google" />
+                           )}
+                           {diriSendiri && (
+                             <span className="shrink-0 px-1 rounded-sm text-[9px] font-semibold bg-pine-wash text-pine border border-pine-line/60">Anda</span>
+                           )}
+                         </div>
+                         <span className="block max-w-[140px] sm:max-w-[200px] truncate text-[11px] text-ink-muted" title={u.email}>{u.email}</span>
+                       </div>
+                     </div>
+                   </td>
+                   <td className={td}><RoleBadge role={u.role} /></td>
+                   <td className={`${td} font-mono tabular-nums text-ink-soft`}>
+                     {u.phone ? `+${u.phone}` : <span className="text-ink-faint">—</span>}
+                   </td>
+                   <td className={td}>
+                     {u.role === 'admin' ? (
+                       <span className="text-pine font-semibold">Tanpa batas</span>
+                     ) : (
+                       <div className="w-[150px]">
+                         <div className="flex items-baseline justify-between gap-2">
+                           <span className={`font-mono tabular-nums ${k.habis ? 'text-clay font-semibold' : 'text-ink'}`}>
+                             {k.used.toLocaleString('id-ID')} / {k.limit.toLocaleString('id-ID')}
+                           </span>
+                           <span className={`text-[10px] tabular-nums ${k.habis ? 'text-clay' : k.hampirHabis ? 'text-honey-deep' : 'text-ink-faint'}`}>{k.pct}%</span>
+                         </div>
+                         <BilahKuota k={k} className="mt-1" />
+                         <span className="block mt-1 text-[10px] text-ink-faint">
+                           per {LABEL_PERIODE[k.period]}{k.reset ? ` · reset ${k.reset}` : ''}
+                         </span>
+                       </div>
+                     )}
+                   </td>
+                   <td className={td}><AksesBlast u={u} /></td>
+                   <td className={td}><StatusBadgeUser status={u.status} /></td>
+                   <td className={`${td} text-right`} onClick={(e) => e.stopPropagation()}>
+                     <span className="inline-flex items-center gap-1 justify-end">
+                       <button
+                         type="button"
+                         onClick={() => handleOpenLogs(u)}
+                         title="Log aktivitas & pesan"
+                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line text-[11px] font-semibold text-ink-soft hover:text-ink hover:border-line-strong transition"
+                       >
+                         <FileText size={12} /> Log
+                       </button>
+                       <button
+                         type="button"
+                         onClick={() => bukaEdit(u)}
+                         aria-label={`Edit ${u.name}`}
+                         title="Edit data & kuota"
+                         className="p-1.5 rounded-md border border-line text-ink-soft hover:text-ink hover:border-line-strong transition"
+                       >
+                         <Edit3 size={13} />
+                       </button>
+                       <button
+                         type="button"
+                         onClick={() => setDetailId(u.id)}
+                         aria-label={`Detail ${u.name}`}
+                         title="Detail & tindakan lain"
+                         className="p-1.5 rounded-md border border-line text-ink-soft hover:text-ink hover:border-line-strong transition"
+                       >
+                         <ChevronRight size={14} />
+                       </button>
+                     </span>
+                   </td>
+                 </tr>
+               );
+             })}
+           </tbody>
+         </table>
+       </div>
+     )}
 
- {/* Status */}
- <td className="py-3.5 px-4">
- <span
- className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-[11px] font-medium ${
- u.status === 'active'
- ? 'bg-pine-soft/15 text-pine border border-pine/30'
- : 'bg-clay/15 text-clay border border-clay-line/30'
- }`}
- >
- {u.status === 'active' ? (
- <>
- <CheckCircle2 size={11} /> Aktif
- </>
- ) : (
- <>
- <XCircle size={11} /> Suspended
- </>
- )}
- </span>
- </td>
+     {users.length > 0 && (
+       <div className="px-3 sm:px-4 py-2.5 border-t border-line text-[11px] text-ink-muted">
+         {filteredUsers.length} dari {users.length} pengguna
+       </div>
+     )}
+   </div>
 
- {/* Aksi */}
- <td className="py-3.5 px-4 text-right">
- <div className="flex items-center justify-end gap-1">
- <button
- onClick={() => handleOpenLogs(u)}
- title="Lihat Log Aktivitas & Pesan User"
- className="p-1.5 text-xs text-sea hover:text-sea-deep hover:bg-info/10 rounded-md transition-colors flex items-center gap-1"
- >
- <FileText size={13} />
- <span>Log</span>
- </button>
+   {/* Dialog detail: semua tindakan per pengguna dikumpulkan di sini supaya
+       baris tabel tidak dipenuhi tujuh ikon tanpa label. */}
+   {detail && (
+     <Modal
+       open={!adaDialogLain}
+       onClose={() => setDetailId(null)}
+       title={detail.name}
+       description={detail.email}
+       icon={<AvatarUser u={detail} besar />}
+       size="xl"
+       footer={
+         <div className="flex items-center gap-2 w-full">
+           {detail.id !== currentUser?.id && (
+             <button
+               type="button"
+               onClick={() => handleDeleteUser(detail)}
+               className="mr-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-md border text-xs font-semibold bg-clay-wash/40 text-clay border-clay-line/50 hover:bg-clay-wash transition"
+             >
+               <Trash2 size={13} /> Hapus
+             </button>
+           )}
+           <button
+             type="button"
+             onClick={() => setDetailId(null)}
+             className="ml-auto px-4 py-2 rounded-md bg-surface-alt text-ink-soft text-xs font-semibold hover:text-ink transition"
+           >
+             Tutup
+           </button>
+         </div>
+       }
+     >
+       <div className="space-y-5">
+         <div className="grid sm:grid-cols-2 gap-4">
+           <section>
+             <h4 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Akun</h4>
+             <dl className="text-xs divide-y divide-line/70 border border-line rounded-md">
+               <BarisDetail label="Role"><RoleBadge role={detail.role} /></BarisDetail>
+               <BarisDetail label="Status"><StatusBadgeUser status={detail.status} /></BarisDetail>
+               <BarisDetail label="Login">
+                 {detail.authProvider === 'google' ? (
+                   <span className="inline-flex items-center gap-1"><Globe size={12} className="text-sea" /> Google</span>
+                 ) : 'Email & password'}
+               </BarisDetail>
+               <BarisDetail label="Telepon">
+                 {detail.phone ? <span className="font-mono">+{detail.phone}</span> : <span className="text-ink-faint">belum diisi</span>}
+               </BarisDetail>
+               <BarisDetail label="ID">
+                 <span className="inline-flex items-center gap-1.5">
+                   <span className="font-mono text-[11px]">{detail.id}</span>
+                   <TombolSalin teks={detail.id} label="Salin ID" />
+                 </span>
+               </BarisDetail>
+             </dl>
+           </section>
+           <section>
+             <h4 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Kuota</h4>
+             {detail.role === 'admin' ? (
+               <div className="border border-line rounded-md p-3 text-xs text-ink-soft">
+                 <span className="text-pine font-semibold">Tanpa batas.</span> Akun admin tidak dihitung kuotanya.
+               </div>
+             ) : (() => {
+               const k = infoKuota(detail);
+               return (
+                 <div className="border border-line rounded-md p-3 space-y-2 text-xs">
+                   <div className="flex items-baseline justify-between gap-2">
+                     <span className={`text-lg font-bold font-mono tabular-nums ${k.habis ? 'text-clay' : 'text-ink'}`}>
+                       {k.used.toLocaleString('id-ID')}
+                       <span className="text-xs font-normal text-ink-muted"> / {k.limit.toLocaleString('id-ID')} pesan</span>
+                     </span>
+                     <span className={`tabular-nums ${k.habis ? 'text-clay' : k.hampirHabis ? 'text-honey-deep' : 'text-ink-muted'}`}>{k.pct}%</span>
+                   </div>
+                   <BilahKuota k={k} />
+                   <p className="text-ink-muted">
+                     Periode per {LABEL_PERIODE[k.period]}{k.reset ? `, dihitung ulang ${k.reset}` : ''}.
+                     {k.habis && <span className="text-clay"> Kuota habis: pesan baru ditolak sampai periode berganti.</span>}
+                   </p>
+                 </div>
+               );
+             })()}
+           </section>
+         </div>
 
- <button
- onClick={() => {
- setSelectedUser(u);
- setEditForm({
-   name: u.name,
-   phone: u.phone || '',
-   role: u.role,
-   status: u.status,
-   quotaPeriod: u.quotaPeriod || 'weekly',
-   quotaLimit: u.quotaLimit ?? u.quotaPerWeek ?? 100,
- });
- setShowEditModal(true);
- }}
- title="Edit User"
- aria-label={`Edit ${u.name}`}
- className="p-1.5 text-xs text-ink-soft hover:text-ink hover:bg-surface-alt rounded-md transition-colors"
- >
- <Edit3 size={13} />
- </button>
-
- <button
- onClick={() => handleRotateKey(u)}
- title="Rotasi API Key"
- aria-label={`Rotasi API key ${u.name}`}
- className="p-1.5 text-xs text-honey hover:text-honey-deep hover:bg-honey/10 rounded-md transition-colors"
- >
- <Key size={13} />
- </button>
-
- {u.authProvider !== 'google' && (
- <button
- onClick={() => {
- setSelectedUser(u);
- setNewPassword('');
- setShowResetModal(true);
- }}
- title="Reset Password"
- aria-label={`Reset password ${u.name}`}
- className="p-1.5 text-xs text-sea hover:text-sea-deep hover:bg-sea-soft/10 rounded-md transition-colors"
- >
- <Lock size={13} />
- </button>
- )}
-
- {u.role !== 'admin' && (
- <button
- onClick={() => {
- setSelectedUser(u);
- setNewPin('');
- setShowResetPinModal(true);
- }}
- title={u.hasBlastPin ? 'Reset PIN Blast Dashboard' : 'Pasang PIN Blast Dashboard'}
- aria-label={`${u.hasBlastPin ? 'Reset' : 'Pasang'} PIN Blast ${u.name}`}
- className={`p-1.5 text-xs rounded-md transition-colors ${
- u.hasBlastPin
- ? 'text-honey hover:text-honey-deep hover:bg-honey/10'
- : 'text-ink-soft hover:text-ink hover:bg-surface-alt'
- }`}
- >
- <RectangleEllipsis size={13} />
- </button>
- )}
-
- <button
- onClick={() => handleViewBlastLink(u)}
- title={u.hasBlastToken ? 'Lihat link akses Blast Dashboard' : 'Link Blast belum dibuat'}
- aria-label={`Link Blast ${u.name}`}
- className={`p-1.5 text-xs rounded-md transition-colors ${
- u.hasBlastToken
- ? 'text-sea hover:text-sea-deep hover:bg-sea-soft/10'
- : 'text-ink-muted hover:text-ink-soft hover:bg-surface-alt'
- }`}
- >
- <Link2 size={13} />
- </button>
-
- {u.id !== currentUser?.id && (
- <button
- onClick={() => handleDeleteUser(u)}
- title="Hapus User"
- aria-label={`Hapus ${u.name}`}
- className="p-1.5 text-xs text-clay hover:text-clay-deep hover:bg-clay/10 rounded-md transition-colors"
- >
- <Trash2 size={13} />
- </button>
- )}
- </div>
- </td>
- </tr>
- );
- })
- )}
- </tbody>
- </table>
- </div>
- </div>
+         <section>
+           <h4 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Tindakan</h4>
+           <div className="grid sm:grid-cols-2 gap-2">
+             <TombolTindakan ikon={<Edit3 size={15} />} judul="Edit data & kuota" ket="Nama, telepon, role, status, limit kuota" onClick={() => bukaEdit(detail)} />
+             <TombolTindakan ikon={<FileText size={15} />} judul="Lihat log" ket="Riwayat pesan dan sesi milik pengguna" onClick={() => handleOpenLogs(detail)} />
+             <TombolTindakan ikon={<Key size={15} />} nada="honey" judul="Rotasi API key" ket="Key lama langsung berhenti berlaku" onClick={() => handleRotateKey(detail)} />
+             {detail.authProvider !== 'google' ? (
+               <TombolTindakan ikon={<Lock size={15} />} judul="Reset password" ket="Pasang password baru untuk login panel" onClick={() => bukaResetPassword(detail)} />
+             ) : (
+               <div className="flex items-start gap-3 p-3 rounded-md border border-dashed border-line text-xs text-ink-muted">
+                 <Lock size={15} className="shrink-0 mt-0.5 text-ink-faint" />
+                 <span>Login lewat Google, jadi tidak memakai password panel.</span>
+               </div>
+             )}
+             {detail.role !== 'admin' && (
+               <TombolTindakan
+                 ikon={<RectangleEllipsis size={15} />}
+                 judul={detail.hasBlastPin ? 'Reset PIN Blast' : 'Pasang PIN Blast'}
+                 ket={detail.hasBlastPin ? 'PIN sudah terpasang' : 'PIN belum ada; user diminta membuat saat membuka Blast'}
+                 onClick={() => bukaResetPin(detail)}
+               />
+             )}
+             <TombolTindakan
+               ikon={<Link2 size={15} />}
+               judul="Link akses Blast"
+               ket={detail.hasBlastToken ? 'Lihat atau salin link login Blast Dashboard' : 'Link belum dibuat'}
+               onClick={() => handleViewBlastLink(detail)}
+             />
+           </div>
+         </section>
+       </div>
+     </Modal>
+   )}
 
  {showEditModal && selectedUser && (
  <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-ink/75 backdrop-blur-xs animate-in fade-in duration-150">
