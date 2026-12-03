@@ -79,6 +79,10 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
       mediaType: data.mediaType, fileName: data.fileName, caption: data.caption,
       priority: data.priority, batchId: data.batchId,
     });
+    // Sama seperti /send: balasan manual berupa gambar/dokumen juga berarti
+    // operator sedang memegang percakapan. Dulu hanya teks yang menjeda bot,
+    // sehingga bot ikut membalas setelah operator mengirim foto.
+    if (!data.batchId) tandaiTakeoverOperator(resolved.sessionId, data.to);
     return reply.code(202).send({ success: true, messageId: msg.id, type: 'media', status: msg.status });
   });
 
@@ -109,6 +113,7 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
       batchId: data.batchId,
       priority: data.priority,
     });
+    if (!data.batchId) tandaiTakeoverOperator(resolved.sessionId, data.to);
     return reply.code(202).send({ success: true, messageId: msg.id, type: 'location', status: msg.status });
   });
 

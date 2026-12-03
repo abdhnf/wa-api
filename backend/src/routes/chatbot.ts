@@ -21,13 +21,20 @@ import {
   removeOptout,
   listApplicableFlows,
   getChatbotFlow,
+  resumeBotForContact,
+  sinkronTemplateChatbot,
+  lepasTemplateChatbot,
+  hitungAturanTemplate,
   type ChatbotStep,
   type MatchType,
+  type BalasanBot,
 } from '../db.js';
 import { tolakSesi } from '../kepemilikan.js';
-import { rencanakanBalasan, adalahOptOut } from '../chatbot.js';
+import { rencanakanBalasan, adalahOptOut, balasanAturan } from '../chatbot.js';
 import { regexValid, MATCH_TYPES } from '../matcher.js';
-import { chatbotFlowSchema, chatbotTestSchema, parseBody } from './schemas.js';
+import {
+  chatbotFlowSchema, chatbotFlowPatchSchema, chatbotTemplateSyncSchema, chatbotTestSchema, parseBody,
+} from './schemas.js';
 import { db } from '../db.js';
 import type { FastifyInstance } from 'fastify';
 
@@ -87,6 +94,36 @@ function validasiSteps(steps: ChatbotStep[] | null | undefined): { ok: true } | 
   return { ok: true };
 }
 
+/**
+ * Buang field yang tidak relevan untuk jenis balasannya.
+ *
+ * Template dashboard menyimpan semua kolom (mis. `location` sisa dari jenis
+ * lama), dan isi seperti itu tidak boleh ikut terkirim atau tersimpan.
+ */
+function rapikanBalasan(b: BalasanBot): BalasanBot {
+  if (b.type === 'media') {
+    return {
+      type: 'media',
+      mediaUrl: b.mediaUrl ?? null,
+      mediaType: b.mediaType ?? 'image',
+      fileName: b.fileName?.trim() || null,
+      text: b.text?.trim() ? b.text : null,
+    };
+  }
+  if (b.type === 'location') {
+    return {
+      type: 'location',
+      location: {
+        latitude: Number(b.location!.latitude),
+        longitude: Number(b.location!.longitude),
+        name: b.location!.name?.trim() || null,
+        address: b.location!.address?.trim() || null,
+      },
+    };
+  }
+  return { type: 'text', text: b.text ?? '' };
+}
+
 export function daftarkanRuteChatbot(app: FastifyInstance): void {
   // ---------- Aturan ----------
 
@@ -128,6 +165,9 @@ export function daftarkanRuteChatbot(app: FastifyInstance): void {
       replyMediaUrl: d.replyMediaUrl ?? null,
       steps: (d.steps as ChatbotStep[]) ?? null,
       cooldownSeconds: d.cooldownSeconds ?? 0,
+      replyMessage: d.replyMessage ? rapikanBalasan(d.replyMessage as BalasanBot) : null,
+      templateId: d.templateId ?? null,
+      templateTitle: d.templateId ? (d.templateTitle ?? null) : null,
     });
 
     return reply.code(201).send({ success: true, flow: listChatbotFlows(req.apiKeyUser!.id).find((f) => f.id === id) });
@@ -135,22 +175,32 @@ export function daftarkanRuteChatbot(app: FastifyInstance): void {
 
   app.patch('/api/v1/chatbot/flows/:id', { preHandler: requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const body = (req.body || {}) as Record<string, unknown>;
+    const parsed = parseBody(chatbotFlowPatchSchema, req.body || {});
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    const body: Record<string, unknown> = { ...parsed.data };
+    if (body.replyMessage) body.replyMessage = rapikanBalasan(body.replyMessage as BalasanBot);
+    // Melepas template (templateId: null) juga melepas judulnya.
+    if (body.templateId === null) body.templateTitle = null;
 
-    if (body.matchType !== undefined && !MATCH_TYPES.includes(body.matchType as MatchType)) {
-      return reply.code(400).send({ error: `matchType harus salah satu dari: ${MATCH_TYPES.join(', ')}` });
+    const lama = getChatbotFlow(id);
+    if (!lama || lama.userId !== req.apiKeyUser!.id) {
+      return reply.code(404).send({ error: 'Aturan tidak ditemukan' });
+    }
+    // Aturan hasil PATCH harus tetap punya sesuatu untuk dikirim. Tanpa cek
+    // ini, `replyText: ""` pada aturan teks biasa menghasilkan aturan aktif
+    // yang cocok tetapi tidak pernah membalas.
+    const gabungan = { ...lama, ...body } as typeof lama;
+    if (!balasanAturan(gabungan) && !(gabungan.steps && gabungan.steps.length > 0)) {
+      return reply.code(400).send({ error: 'Aturan butuh replyText, replyMessage, atau steps' });
+    }
+    if (gabungan.templateId && !gabungan.replyMessage) {
+      return reply.code(400).send({ error: 'templateId harus disertai replyMessage (isi template)' });
     }
     // Regex diperiksa dengan nilai gabungan: mengubah hanya `matchValue` pada
     // aturan yang sudah bertipe regex harus tetap divalidasi.
     if (body.matchType !== undefined || body.matchValue !== undefined) {
-      const lama = getChatbotFlow(id);
-      if (lama && lama.userId === req.apiKeyUser!.id) {
-        const regex = validasiRegex(
-          body.matchType !== undefined ? body.matchType : lama.matchType,
-          body.matchValue !== undefined ? body.matchValue : lama.matchValue,
-        );
-        if (!regex.ok) return reply.code(400).send({ error: regex.error });
-      }
+      const regex = validasiRegex(gabungan.matchType, gabungan.matchValue);
+      if (!regex.ok) return reply.code(400).send({ error: regex.error });
     }
     if (body.sessionId) {
       const tolak = tolakSesi(req.apiKeyUser, String(body.sessionId));
@@ -176,12 +226,55 @@ export function daftarkanRuteChatbot(app: FastifyInstance): void {
     return { success: true, deleted: id };
   });
 
+  // ---------- Template (dipakai wa-broadcast-dashboard) ----------
+  //
+  // Aturan menyimpan SALINAN isi template, karena wa-api tidak membaca
+  // database dashboard. Dua endpoint ini menjaga salinan itu tetap sesuai:
+  // dashboard memanggilnya setelah template diubah atau dihapus.
+
+  app.put('/api/v1/chatbot/templates/:templateId', { preHandler: requireAuth }, async (req, reply) => {
+    const { templateId } = req.params as { templateId: string };
+    const parsed = parseBody(chatbotTemplateSyncSchema, req.body);
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    const n = sinkronTemplateChatbot(
+      req.apiKeyUser!.id,
+      templateId,
+      parsed.data.title ?? null,
+      rapikanBalasan(parsed.data.replyMessage as BalasanBot),
+    );
+    return { success: true, templateId, updated: n };
+  });
+
+  app.delete('/api/v1/chatbot/templates/:templateId', { preHandler: requireAuth }, async (req) => {
+    const { templateId } = req.params as { templateId: string };
+    const total = hitungAturanTemplate(req.apiKeyUser!.id, templateId);
+    const disabled = lepasTemplateChatbot(req.apiKeyUser!.id, templateId);
+    return { success: true, templateId, total, disabled };
+  });
+
   // ---------- Percakapan ----------
 
   app.get('/api/v1/chatbot/sessions', { preHandler: requireAuth }, async (req) => {
     const q = (req.query || {}) as { limit?: string };
     const limit = Math.max(1, Math.min(parseInt(q.limit || '50', 10) || 50, 200));
     return { sessions: listChatbotSessions(req.apiKeyUser!.id, limit) };
+  });
+
+  /**
+   * Aktifkan lagi bot untuk satu kontak sebelum jeda ambil-alih 24 jam habis.
+   *
+   * Tanpa ini operator yang sudah selesai membalas manual tidak punya cara
+   * menyerahkan kembali percakapan ke bot selain menunggu sehari penuh.
+   */
+  app.post('/api/v1/chatbot/sessions/resume', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { sessionId?: string; contactPhone?: string };
+    if (!body.sessionId || !body.contactPhone) {
+      return reply.code(400).send({ error: 'sessionId dan contactPhone wajib diisi' });
+    }
+    const tolak = tolakSesi(req.apiKeyUser, body.sessionId);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    resumeBotForContact(body.sessionId, body.contactPhone.replace(/\D/g, ''));
+    return { success: true };
   });
 
   // ---------- Opt-out ----------
@@ -252,7 +345,12 @@ export function daftarkanRuteChatbot(app: FastifyInstance): void {
       optOut: adalahOptOut(text),
       matched: Boolean(rencana),
       reply: rencana?.reply ?? null,
+      // Isi lengkap (teks/media/lokasi) supaya panel bisa menampilkan
+      // pratinjau yang sama dengan yang akan diterima pelanggan.
+      replyMessage: rencana?.pesan ?? null,
       flowId: rencana?.flowId ?? null,
+      flowName: rencana ? flows.find((f) => f.id === rencana.flowId)?.name ?? null : null,
+      ulang: rencana?.ulang ?? false,
       nextStep: rencana?.nextStep ?? null,
       selesai: rencana?.selesai ?? null,
       // Jumlah aturan yang diperiksa membantu operator memahami kenapa tidak

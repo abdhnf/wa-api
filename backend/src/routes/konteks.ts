@@ -301,9 +301,30 @@ setPenandaBaca(async (pesan) => {
   await engine.markRead(pesan.sessionId, pesan.fromJid, pesan.waMessageId);
 });
 
-setPengirimBalasan(async ({ sessionId, to, text, priority }) => {
+// Balasan bot bisa berupa teks, media, atau lokasi (template dashboard). Satu
+// pemetaan di sini supaya bentuknya sama persis dengan kiriman manual lewat
+// /messages/send, /send-media, dan /send-location.
+setPengirimBalasan(async ({ sessionId, to, balasan, priority }) => {
   const owner = getSessionOwnerId(sessionId);
-  return manager.enqueue({ sessionId, userId: owner, mode: 'text', to, text, priority });
+  if (balasan.type === 'media' && balasan.mediaUrl) {
+    return manager.enqueue({
+      sessionId, userId: owner, mode: 'media', to, priority,
+      mediaUrl: balasan.mediaUrl,
+      mediaType: balasan.mediaType ?? 'image',
+      fileName: balasan.fileName ?? undefined,
+      caption: balasan.text ?? undefined,
+    });
+  }
+  if (balasan.type === 'location' && balasan.location) {
+    return manager.enqueue({
+      sessionId, userId: owner, mode: 'location', to, priority,
+      latitude: balasan.location.latitude,
+      longitude: balasan.location.longitude,
+      name: balasan.location.name ?? undefined,
+      address: balasan.location.address ?? undefined,
+    });
+  }
+  return manager.enqueue({ sessionId, userId: owner, mode: 'text', to, text: balasan.text ?? '', priority });
 });
 
 // Perubahan status pesan -> event webhook `message.status`.

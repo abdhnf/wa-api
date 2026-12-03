@@ -13,7 +13,7 @@
 import { normalizeInbound } from './inbound.js';
 import { insertInboundMessage, getSessionOwnerId, type InboundMessage } from './db.js';
 import { pancarkanEvent } from './webhook.js';
-import { prosesChatbot } from './chatbot.js';
+import { prosesChatbot, type PengirimBalasanBot } from './chatbot.js';
 
 /**
  * Pengirim balasan bot, disuntikkan dari luar.
@@ -23,12 +23,7 @@ import { prosesChatbot } from './chatbot.js';
  * `undefined` pada saat modul dievaluasi. Pemanggil mendaftarkannya sekali
  * lewat `setPengirimBalasan()`.
  */
-type PengirimBalasan = (input: {
-  sessionId: string;
-  to: string;
-  text: string;
-  priority: 'high';
-}) => Promise<unknown>;
+type PengirimBalasan = PengirimBalasanBot;
 
 let pengirimBalasan: PengirimBalasan | null = null;
 

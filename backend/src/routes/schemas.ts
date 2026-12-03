@@ -191,7 +191,38 @@ const chatbotStepSchema = z.object({
   end: z.boolean().optional(),
 });
 
-export const chatbotFlowSchema = z.object({
+/**
+ * Isi balasan bot: teks, media, atau lokasi — tiga jenis template dashboard.
+ * Field yang tidak relevan untuk jenisnya dibuang di rute (`rapikanBalasan`).
+ */
+export const balasanBotSchema = z.object({
+  type: z.enum(['text', 'media', 'location']),
+  text: z.string().max(4000).optional().nullable(),
+  mediaUrl: z.string().max(2048).url().refine((u) => /^https?:\/\//i.test(u), 'mediaUrl harus http(s)').optional().nullable(),
+  mediaType: z.enum(['image', 'video', 'audio', 'document']).optional().nullable(),
+  fileName: z.string().max(255).optional().nullable(),
+  location: z.object({
+    latitude: z.coerce.number().min(-90).max(90),
+    longitude: z.coerce.number().min(-180).max(180),
+    name: z.string().max(200).optional().nullable(),
+    address: z.string().max(500).optional().nullable(),
+  }).optional().nullable(),
+}).superRefine((b, ctx) => {
+  if (b.type === 'text' && !b.text?.trim()) {
+    ctx.addIssue({ code: 'custom', path: ['text'], message: 'Balasan teks wajib punya isi' });
+  }
+  if (b.type === 'media' && !b.mediaUrl) {
+    ctx.addIssue({ code: 'custom', path: ['mediaUrl'], message: 'Balasan media wajib punya mediaUrl' });
+  }
+  if (b.type === 'media' && !b.mediaType) {
+    ctx.addIssue({ code: 'custom', path: ['mediaType'], message: 'Balasan media wajib punya mediaType' });
+  }
+  if (b.type === 'location' && !b.location) {
+    ctx.addIssue({ code: 'custom', path: ['location'], message: 'Balasan lokasi wajib punya koordinat' });
+  }
+});
+
+const chatbotFlowDasar = z.object({
   name: z.string().min(1).max(120),
   // NULL/kosong = berlaku untuk semua sesi milik user.
   sessionId: z.string().optional().nullable(),
@@ -203,8 +234,35 @@ export const chatbotFlowSchema = z.object({
   replyMediaUrl: z.string().url().optional().nullable(),
   steps: z.array(chatbotStepSchema).optional().nullable(),
   cooldownSeconds: z.coerce.number().int().min(0).max(86400).optional(),
-}).refine((d) => Boolean(d.replyText) || Boolean(d.steps && d.steps.length > 0), {
-  message: 'Butuh replyText atau steps',
+  // Balasan lengkap; bila ada, menggantikan replyText/replyMediaUrl.
+  replyMessage: balasanBotSchema.optional().nullable(),
+  // Template dashboard asal replyMessage. Dipakai untuk sinkronisasi.
+  templateId: z.string().min(1).max(64).optional().nullable(),
+  templateTitle: z.string().max(180).optional().nullable(),
+});
+
+export const chatbotFlowSchema = chatbotFlowDasar
+  .refine(
+    (d) => Boolean(d.replyText?.trim()) || Boolean(d.replyMessage) || Boolean(d.steps && d.steps.length > 0),
+    { message: 'Butuh replyText, replyMessage, atau steps' },
+  )
+  .refine((d) => !d.templateId || Boolean(d.replyMessage), {
+    message: 'templateId harus disertai replyMessage (isi template)',
+  });
+
+/**
+ * PATCH aturan: semua field opsional, tapi tetap divalidasi.
+ *
+ * Sebelumnya PATCH meneruskan body mentah ke database: `enabled: "false"`
+ * (string) tersimpan sebagai aktif, `priority: "abc"` menjadi NaN, dan
+ * `cooldownSeconds` negatif lolos.
+ */
+export const chatbotFlowPatchSchema = chatbotFlowDasar.partial();
+
+/** Sinkronisasi isi template dari dashboard ke aturan yang memakainya. */
+export const chatbotTemplateSyncSchema = z.object({
+  title: z.string().max(180).optional().nullable(),
+  replyMessage: balasanBotSchema,
 });
 
 export const chatbotTestSchema = z.object({

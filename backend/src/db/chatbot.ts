@@ -22,6 +22,20 @@ export interface ChatbotStep {
   end?: boolean;
 }
 
+/**
+ * Isi balasan bot. Bentuknya sama dengan tiga jenis template di dashboard
+ * (teks, media, lokasi) supaya template bisa dipakai apa adanya.
+ */
+export interface BalasanBot {
+  type: 'text' | 'media' | 'location';
+  /** Teks untuk `text`, caption untuk `media`. */
+  text?: string | null;
+  mediaUrl?: string | null;
+  mediaType?: 'image' | 'video' | 'audio' | 'document' | null;
+  fileName?: string | null;
+  location?: { latitude: number; longitude: number; name?: string | null; address?: string | null } | null;
+}
+
 export interface ChatbotFlow {
   id: string;
   userId: string;
@@ -35,6 +49,11 @@ export interface ChatbotFlow {
   replyMediaUrl: string | null;
   steps: ChatbotStep[] | null;
   cooldownSeconds: number;
+  /** Balasan lengkap (teks/media/lokasi). Bila ada, menggantikan `replyText`/`replyMediaUrl`. */
+  replyMessage: BalasanBot | null;
+  /** Template dashboard asal `replyMessage`; `null` bila balasan ditulis langsung. */
+  templateId: string | null;
+  templateTitle: string | null;
   createdAt: string;
 }
 
@@ -59,6 +78,16 @@ function parseSteps(raw: unknown): ChatbotStep[] | null {
   }
 }
 
+function parseBalasan(raw: unknown): BalasanBot | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' && typeof v.type === 'string' ? (v as BalasanBot) : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapFlow(r: any): ChatbotFlow {
   return {
     id: r.id,
@@ -73,6 +102,9 @@ function mapFlow(r: any): ChatbotFlow {
     replyMediaUrl: r.reply_media_url ?? null,
     steps: parseSteps(r.steps),
     cooldownSeconds: Number(r.cooldown_seconds) || 0,
+    replyMessage: parseBalasan(r.reply_message),
+    templateId: r.template_id ?? null,
+    templateTitle: r.template_title ?? null,
     createdAt: r.created_at,
   };
 }
@@ -81,8 +113,8 @@ export function insertChatbotFlow(f: Omit<ChatbotFlow, 'createdAt'>): void {
   db.prepare(
     `INSERT INTO chatbot_flows
        (id, user_id, session_id, name, enabled, priority, match_type, match_value,
-        reply_text, reply_media_url, steps, cooldown_seconds)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        reply_text, reply_media_url, steps, cooldown_seconds, reply_message, template_id, template_title)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     f.id,
     f.userId,
@@ -96,6 +128,9 @@ export function insertChatbotFlow(f: Omit<ChatbotFlow, 'createdAt'>): void {
     f.replyMediaUrl,
     f.steps ? JSON.stringify(f.steps) : null,
     f.cooldownSeconds,
+    f.replyMessage ? JSON.stringify(f.replyMessage) : null,
+    f.templateId,
+    f.templateTitle,
   );
 }
 
@@ -112,7 +147,8 @@ export function updateChatbotFlow(
   db.prepare(
     `UPDATE chatbot_flows SET
        session_id = ?, name = ?, enabled = ?, priority = ?, match_type = ?,
-       match_value = ?, reply_text = ?, reply_media_url = ?, steps = ?, cooldown_seconds = ?
+       match_value = ?, reply_text = ?, reply_media_url = ?, steps = ?, cooldown_seconds = ?,
+       reply_message = ?, template_id = ?, template_title = ?
      WHERE id = ? AND user_id = ?`
   ).run(
     next.sessionId,
@@ -125,10 +161,59 @@ export function updateChatbotFlow(
     next.replyMediaUrl,
     next.steps ? JSON.stringify(next.steps) : null,
     next.cooldownSeconds,
+    next.replyMessage ? JSON.stringify(next.replyMessage) : null,
+    next.templateId,
+    next.templateTitle,
     id,
     userId,
   );
   return true;
+}
+
+/**
+ * Perbarui isi balasan semua aturan yang memakai satu template.
+ *
+ * Dipanggil dashboard setelah template diubah. Aturan menyimpan salinan isi
+ * template; tanpa sinkronisasi ini bot terus mengirim isi lama padahal
+ * operator sudah memperbaiki templatenya.
+ */
+export function sinkronTemplateChatbot(
+  userId: string,
+  templateId: string,
+  templateTitle: string | null,
+  balasan: BalasanBot,
+): number {
+  const res = db
+    .prepare(
+      `UPDATE chatbot_flows SET reply_message = ?, template_title = ?
+       WHERE user_id = ? AND template_id = ?`
+    )
+    .run(JSON.stringify(balasan), templateTitle, userId, templateId) as any;
+  return Number(res?.changes ?? 0);
+}
+
+/**
+ * Template asal dihapus: aturan yang memakainya dinonaktifkan.
+ *
+ * Tidak dihapus — nama, pemicu, dan salinan balasannya tetap ada supaya
+ * operator cukup memilih template pengganti lalu mengaktifkannya lagi. Tidak
+ * dibiarkan aktif juga: operator yang menghapus template jelas tidak ingin
+ * isinya terus terkirim lewat bot. `template_id` dipertahankan supaya dashboard
+ * bisa menandai aturan ini "templatenya sudah dihapus".
+ */
+export function lepasTemplateChatbot(userId: string, templateId: string): number {
+  const res = db
+    .prepare('UPDATE chatbot_flows SET enabled = 0 WHERE user_id = ? AND template_id = ? AND enabled = 1')
+    .run(userId, templateId) as any;
+  return Number(res?.changes ?? 0);
+}
+
+/** Aturan milik user yang memakai satu template (aktif maupun tidak). */
+export function hitungAturanTemplate(userId: string, templateId: string): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS n FROM chatbot_flows WHERE user_id = ? AND template_id = ?')
+    .get(userId, templateId) as any;
+  return Number(row?.n ?? 0);
 }
 
 export function deleteChatbotFlow(id: string, userId: string): boolean {

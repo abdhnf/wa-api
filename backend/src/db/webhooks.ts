@@ -324,15 +324,29 @@ function mapDelivery(r: any): WebhookDelivery {
   };
 }
 
-/** Baris yang siap dicoba sekarang, urut terlama dulu. */
-export function ambilPengirimanSiap(limit = 20): WebhookDelivery[] {
+/**
+ * Baris yang siap dicoba sekarang, urut terlama dulu, dibatasi per webhook.
+ *
+ * Batas per webhook (`perWebhook`) yang membuat antrean adil: sebelumnya
+ * `LIMIT` global mengambil 20 baris terlama, dan bila semuanya milik satu
+ * endpoint yang sedang mati atau kena batas per menit, webhook pengguna lain
+ * tidak pernah terambil sampai tumpukan itu habis.
+ */
+export function ambilPengirimanSiap(limit = 100, perWebhook = 5): WebhookDelivery[] {
   const rows = db
     .prepare(
-      `SELECT * FROM webhook_deliveries
-       WHERE status = 'pending' AND next_attempt_at <= ?
-       ORDER BY next_attempt_at ASC LIMIT ?`
+      `SELECT * FROM (
+         SELECT d.*, ROW_NUMBER() OVER (
+           PARTITION BY webhook_id ORDER BY next_attempt_at ASC, rowid ASC
+         ) AS urut
+         FROM webhook_deliveries d
+         WHERE status = 'pending' AND next_attempt_at <= ?
+       )
+       WHERE urut <= ?
+       ORDER BY next_attempt_at ASC
+       LIMIT ?`
     )
-    .all(Date.now(), limit) as any[];
+    .all(Date.now(), perWebhook, limit) as any[];
   return rows.map(mapDelivery);
 }
 

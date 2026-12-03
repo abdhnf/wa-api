@@ -342,33 +342,68 @@ async function kirimSatu(delivery: {
 }
 
 let timer: NodeJS.Timeout | undefined;
-let sedangJalan = false;
 
-/** Satu putaran worker. Diekspor supaya bisa dipanggil langsung dari uji. */
-export async function jalankanSatuPutaran(limit = 20): Promise<{ dicoba: number; berhasil: number }> {
-  if (sedangJalan) return { dicoba: 0, berhasil: 0 };
-  sedangJalan = true;
+/** Webhook yang kirimannya sedang diproses; putaran lain melewatinya. */
+const sedangDikirim = new Set<string>();
+
+/**
+ * Kirim antrean satu webhook secara berurutan.
+ *
+ * Berhenti pada kegagalan pertama: endpoint yang baru saja menolak atau timeout
+ * hampir pasti akan melakukan hal yang sama untuk baris berikutnya, dan
+ * mencobanya satu per satu hanya menahan slot webhook ini lebih lama.
+ */
+async function kirimAntreanWebhook(daftar: Awaited<ReturnType<typeof ambilPengirimanSiap>>): Promise<{ dicoba: number; berhasil: number }> {
   let dicoba = 0;
   let berhasil = 0;
+  for (const d of daftar) {
+    if (!bolehKirimSekarang(d.webhookId)) break; // ditunda, tetap `pending`
+    dicoba++;
+    if (await kirimSatu(d)) berhasil++;
+    else break;
+  }
+  return { dicoba, berhasil };
+}
 
+/**
+ * Satu putaran worker. Diekspor supaya bisa dipanggil langsung dari uji.
+ *
+ * Tiap webhook diproses paralel dan mandiri. Sebelumnya satu putaran mengirim
+ * semua baris berurutan dengan kunci global: satu endpoint yang timeout 10 detik
+ * untuk 20 baris menahan SEMUA webhook (termasuk milik pengguna lain) selama
+ * lebih dari tiga menit.
+ */
+export async function jalankanSatuPutaran(limit = 100): Promise<{ dicoba: number; berhasil: number }> {
+  let siap: Awaited<ReturnType<typeof ambilPengirimanSiap>>;
   try {
-    const siap = ambilPengirimanSiap(limit);
-    for (const d of siap) {
-      if (!bolehKirimSekarang(d.webhookId)) {
-        // Ditunda, bukan dibuang: barisnya tetap `pending` dan dicoba pada
-        // putaran berikutnya setelah jendela per menitnya longgar.
-        continue;
-      }
-      dicoba++;
-      if (await kirimSatu(d)) berhasil++;
-    }
+    siap = ambilPengirimanSiap(limit);
   } catch (err) {
-    console.error('[webhook] Worker gagal pada satu putaran:', err);
-  } finally {
-    sedangJalan = false;
+    console.error('[webhook] Worker gagal membaca antrean:', err);
+    return { dicoba: 0, berhasil: 0 };
   }
 
-  return { dicoba, berhasil };
+  const perWebhook = new Map<string, typeof siap>();
+  for (const d of siap) {
+    if (sedangDikirim.has(d.webhookId)) continue;
+    if (!perWebhook.has(d.webhookId)) perWebhook.set(d.webhookId, []);
+    perWebhook.get(d.webhookId)!.push(d);
+  }
+
+  const hasil = await Promise.all(
+    [...perWebhook.entries()].map(async ([webhookId, daftar]) => {
+      sedangDikirim.add(webhookId);
+      try {
+        return await kirimAntreanWebhook(daftar);
+      } catch (err) {
+        console.error(`[webhook] Worker gagal untuk ${webhookId}:`, err);
+        return { dicoba: 0, berhasil: 0 };
+      } finally {
+        sedangDikirim.delete(webhookId);
+      }
+    }),
+  );
+
+  return hasil.reduce((a, b) => ({ dicoba: a.dicoba + b.dicoba, berhasil: a.berhasil + b.berhasil }), { dicoba: 0, berhasil: 0 });
 }
 
 /**

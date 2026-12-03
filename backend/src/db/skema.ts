@@ -464,6 +464,15 @@ CREATE TABLE IF NOT EXISTS cek_nomor_wa (
 );
 `);
 
+// Balasan chatbot berbasis template (teks/media/lokasi). `reply_message` berisi
+// salinan isi template (JSON), bukan rujukan: wa-api tidak membaca database
+// dashboard. `template_id` menautkan aturan ke template asalnya supaya
+// dashboard bisa menyinkronkan isi saat template diubah atau dihapus.
+ensureColumn('chatbot_flows', 'reply_message', 'TEXT');
+ensureColumn('chatbot_flows', 'template_id', 'TEXT');
+ensureColumn('chatbot_flows', 'template_title', 'TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS idx_chatbot_flows_template ON chatbot_flows (user_id, template_id) WHERE template_id IS NOT NULL');
+
 try {
   db.exec(`UPDATE users SET quota_limit = quota_per_week WHERE quota_limit IS NULL OR quota_limit = 100`);
   db.exec(`UPDATE users SET used_in_period = used_this_week WHERE used_in_period IS NULL`);
