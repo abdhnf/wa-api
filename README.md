@@ -585,6 +585,15 @@ Penerima di batch itu yang belum dikenal sistem diperlakukan sesuai setelan sesi
 Kelonggaran kedua mode dicabut 24 jam setelah 463/475 dan selama rasio balasan memotong kuota. Lonjakan blokir dan
 awal warm-up tetap menghentikan semua kontak baru.
 
+**Bypass darurat kuota kontak baru.** Untuk pengumuman mendesak, pemilik sesi bisa melewati kuota kontak baru
+selama 1-24 jam (`PUT /sessions/:id/antiban/kontak-baru-bypass`, `{"enabled":true,"jam":4,"batchId":"…","alasan":"…"}`),
+atau lewat Live Monitor / halaman Blast dashboard. Dengan `batchId` hanya kampanye itu yang lolos, dan kampanye itu
+didahulukan di antrean sampai habis; tanpa `batchId` berlaku untuk semua pesan antrean normal sesi. Yang dilewati:
+kuota per jam/hari dan potongan rasio balasan. Yang **tetap menahan**: lonjakan blokir, 2 hari pertama warm-up,
+sanksi 463/475 (24 jam), jam kirim, batas kirim umum, dan warm-up. Bypass mati sendiri; setiap pesan yang lolos
+karenanya tercatat di log keputusan guard beserta alasannya, dan kontak yang dikirimi tetap memakai kuota.
+Pesan satuan `priority: "high"` (balasan inbox/operator) memang tidak pernah kena kuota ini.
+
 ---
 
 ## 8. License

@@ -118,6 +118,9 @@ ensureColumn('sessions', 'jam_kirim_setelan', 'TEXT');
 // (kuota kontak baru ×3) atau 'batasUmum' (tanpa kuota kontak baru). Kolom
 // sendiri supaya tidak ikut terhapus saat preset diganti.
 ensureColumn('sessions', 'kontak_ditandai', 'TEXT');
+// Bypass darurat kuota kontak baru (JSON, lihat BypassKontakBaru di
+// db/kesehatan.ts). Selalu berbatas waktu; NULL = tidak ada bypass.
+ensureColumn('sessions', 'kontak_baru_bypass', 'TEXT');
 ensureColumn('sessions', 'number_profile', "TEXT DEFAULT 'mature'");
 ensureColumn('users', 'google_id', 'TEXT');
 ensureColumn('users', 'auth_provider', "TEXT DEFAULT 'local'");

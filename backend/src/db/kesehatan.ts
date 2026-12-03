@@ -87,6 +87,45 @@ export function simpanKontakDitandai(sessionId: string, mode: 'longgar' | 'batas
   db.prepare('UPDATE sessions SET kontak_ditandai = ? WHERE id = ?').run(mode, sessionId);
 }
 
+/**
+ * Bypass darurat kuota kontak baru untuk satu sesi.
+ *
+ * Selalu punya `sampai` (maks. 24 jam): bypass yang lupa dimatikan adalah cara
+ * paling umum nomor terkena pembatasan. `batchId` null = semua pesan antrean
+ * normal sesi ini; berisi = hanya kampanye itu.
+ */
+export interface BypassKontakBaru {
+  mulai: number;
+  sampai: number;
+  batchId: string | null;
+  alasan: string | null;
+  olehId: string | null;
+  olehNama: string | null;
+}
+
+/** Bypass yang masih berlaku, atau null (kosong, rusak, atau sudah lewat). */
+export function getBypassKontakBaru(sessionId: string, now = Date.now()): BypassKontakBaru | null {
+  const row = db.prepare('SELECT kontak_baru_bypass FROM sessions WHERE id = ?').get(sessionId) as any;
+  if (!row?.kontak_baru_bypass) return null;
+  let raw: any;
+  try { raw = JSON.parse(row.kontak_baru_bypass); } catch { return null; }
+  if (!raw || !Number.isFinite(raw.sampai) || raw.sampai <= now) return null;
+  const teks = (v: unknown) => (typeof v === 'string' && v ? v : null);
+  return {
+    mulai: Number.isFinite(raw.mulai) ? raw.mulai : now,
+    sampai: raw.sampai,
+    batchId: teks(raw.batchId),
+    alasan: teks(raw.alasan),
+    olehId: teks(raw.olehId),
+    olehNama: teks(raw.olehNama),
+  };
+}
+
+/** Simpan bypass, atau null untuk mematikannya. */
+export function simpanBypassKontakBaru(sessionId: string, bypass: BypassKontakBaru | null): void {
+  db.prepare('UPDATE sessions SET kontak_baru_bypass = ? WHERE id = ?').run(bypass ? JSON.stringify(bypass) : null, sessionId);
+}
+
 export function deleteSession(id: string): void {
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
 }

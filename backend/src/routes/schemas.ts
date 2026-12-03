@@ -130,6 +130,20 @@ export const antiBanSettingsSchema = z.object({
   message: 'Isi minimal salah satu: preset, config, jamKirim, atau kontakDitandai',
 });
 
+/**
+ * PUT /sessions/:id/antiban/kontak-baru-bypass. Bypass darurat kuota kontak
+ * baru, selalu berbatas waktu (1-24 jam). `batchId` membatasinya ke satu
+ * kampanye; kosong = semua pesan antrean normal sesi.
+ */
+export const bypassKontakBaruSchema = z.object({
+  enabled: z.boolean(),
+  jam: z.coerce.number().int().min(1).max(24).optional(),
+  batchId: z.string().min(1).max(128).optional().nullable(),
+  alasan: z.string().max(200).optional().nullable(),
+}).strict().refine((d) => !d.enabled || d.jam !== undefined, {
+  message: 'jam (1-24) wajib diisi saat menyalakan bypass',
+});
+
 /** POST /sessions/:id/kontak-dikenal: cek status dikenal sejumlah nomor. */
 export const kontakDikenalSchema = z.object({
   nomor: z.array(z.string().min(3).max(32)).min(1).max(1000),

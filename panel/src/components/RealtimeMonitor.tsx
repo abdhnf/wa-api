@@ -10,7 +10,7 @@ import {
 import { type Session, EMPTY_SESSIONS } from '../dummyData';
 import { QueueTable } from './QueueTable';
 import { adaYangBerjalan, type BarisAntrean } from '../lib/antrean';
-import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiSetJamKirimBypass, apiPatchAntiBanSettings } from '../api';
+import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiSetJamKirimBypass, apiPatchAntiBanSettings, apiSetKontakBaruBypass } from '../api';
 import { Toast } from './Toast';
 import { ConfirmDialog, Modal } from './ui/Modal';
 import { AutoRotateSettings } from './AutoRotateSettings';
@@ -108,7 +108,8 @@ export function classifyPauseReason(reason?: string): PauseInfo {
       title: 'Kuota kontak baru habis',
       detail:
         'Batas pesan ke kontak baru (nomor yang belum pernah mengirim pesan ke nomor ini) tercapai. ' +
-        'Antrean lanjut otomatis saat kuota pulih; kontak yang membalas tidak dihitung lagi.',
+        'Antrean lanjut otomatis saat kuota pulih; kontak yang membalas tidak dihitung lagi. ' +
+        'Kalau mendesak, pakai "Bypass darurat" (berbatas waktu).',
       needsAction: false,
     };
   }
@@ -846,6 +847,43 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
     }
   };
 
+  // Bypass darurat kuota kontak baru (berbatas waktu).
+  const [bypassKbOpen, setBypassKbOpen] = useState(false);
+  const [bypassKbForm, setBypassKbForm] = useState<{ jam: number; cakupan: 'semua' | 'batch'; batchId: string; alasan: string }>({ jam: 1, cakupan: 'semua', batchId: '', alasan: '' });
+  const [savingBypassKb, setSavingBypassKb] = useState(false);
+  /** Kampanye yang masih punya pesan menunggu di sesi ini, untuk pilihan cakupan bypass. */
+  const batchMenunggu = useMemo(() => {
+    const hitung = new Map<string, number>();
+    for (const r of queue) {
+      if (r.batchId && (r.status === 'queued' || r.status === 'pending')) hitung.set(r.batchId, (hitung.get(r.batchId) ?? 0) + 1);
+    }
+    return [...hitung.entries()].map(([id, n]) => ({ id, n }));
+  }, [queue]);
+  const bukaBypassKb = () => {
+    setBypassKbForm({ jam: 1, cakupan: batchMenunggu.length ? 'batch' : 'semua', batchId: batchMenunggu[0]?.id ?? '', alasan: '' });
+    setBypassKbOpen(true);
+  };
+  const simpanBypassKb = async (aktif: boolean) => {
+    if (!selectedSessionId) return;
+    setSavingBypassKb(true);
+    try {
+      const f = bypassKbForm;
+      const res = await apiSetKontakBaruBypass(selectedSessionId, aktif
+        ? { enabled: true, jam: f.jam, batchId: f.cakupan === 'batch' ? f.batchId || null : null, alasan: f.alasan.trim() || null }
+        : { enabled: false });
+      if (res?.antiBan) setAntiBanData(res.antiBan);
+      showToast(aktif
+        ? `Bypass kuota kontak baru aktif ${f.jam} jam${f.cakupan === 'batch' ? ' untuk kampanye terpilih' : ''}. Mati sendiri setelahnya.`
+        : 'Bypass kuota kontak baru dimatikan.', aktif ? 'info' : 'success');
+      setBypassKbOpen(false);
+      fetchQueue();
+    } catch (err: any) {
+      showToast(`Gagal mengubah bypass: ${err.message}`, 'error');
+    } finally {
+      setSavingBypassKb(false);
+    }
+  };
+
   const [savingKontakDitandai, setSavingKontakDitandai] = useState(false);
   /** Parameter anti-ban yang dialog detailnya sedang terbuka. */
   const [paramDetail, setParamDetail] = useState<IdParamAntiBan | null>(null);
@@ -1045,6 +1083,9 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   const zona = namaZona(ab?.jamKirim?.zona);
   const kb = ab?.kontakBaru;
   const kontakBaruHabis = kb && (kb.anggaranHari === 0 || kb.terpakaiHari >= kb.anggaranHari || kb.terpakaiJam >= kb.anggaranJam);
+  const bypassKb = kb?.bypass?.aktif ? kb.bypass : null;
+  const jamSelesaiBypassKb = bypassKb ? new Date(bypassKb.sampai).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '';
+  const cakupanBypassKb = bypassKb ? (bypassKb.batchId ? `kampanye ${bypassKb.batchId}` : 'semua pesan') : '';
   const rrNonaktif = ab?.currentConfig?.replyRatio?.enabled === false;
   const cooldownCount: number = ab?.replyRatio?.contactsOnCooldown ?? 0;
   const timelockAktif = Boolean(ab?.timelock?.isActive);
@@ -1091,11 +1132,15 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
           ? { label: 'Nonaktif', nada: 'info' }
           : kb.blokirStopSampai
             ? { label: 'Dihentikan', nada: 'warn' }
-            : kontakBaruHabis
+            : bypassKb
+              ? { label: 'Bypass', nada: 'wait' }
+              : kontakBaruHabis
               ? { label: 'Habis', nada: 'wait' }
               : { label: 'Tersedia', nada: 'ok' },
       nilai: kb ? `${kb.terpakaiHari}/${kb.anggaranHari} hari · ${kb.terpakaiJam}/${kb.anggaranJam} jam` : '-',
-      ringkas: `Dikenal: ${kb?.kontakDikenal ?? 0} pernah chat, ${kb?.kontakBerToken ?? '-'} ber-token. Berriwayat kirim: ${kb?.kontakRiwayat ?? '-'} (×${kb?.kaliDitandai ?? 3}). Bertanda: ${(kb?.modeDitandai ?? 'longgar') === 'batasUmum' ? 'batas umum' : `×${kb?.kaliDitandai ?? 3}`}.`,
+      ringkas: bypassKb
+        ? `Bypass darurat sampai ${jamSelesaiBypassKb} (${cakupanBypassKb}). Mati sendiri.`
+        : `Dikenal: ${kb?.kontakDikenal ?? 0} pernah chat, ${kb?.kontakBerToken ?? '-'} ber-token. Berriwayat kirim: ${kb?.kontakRiwayat ?? '-'} (×${kb?.kaliDitandai ?? 3}). Bertanda: ${(kb?.modeDitandai ?? 'longgar') === 'batasUmum' ? 'batas umum' : `×${kb?.kaliDitandai ?? 3}`}.`,
       bisaAtur: true,
     },
     {
@@ -1236,6 +1281,35 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         if (!kb) return null;
         return (
           <div className="space-y-3">
+            {bypassKb ? (
+              <div className="rounded-md border border-honey-line/70 bg-honey-wash/40 p-3 space-y-2">
+                <p className="flex items-start gap-1.5 text-xs font-semibold text-honey-deep">
+                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                  Bypass darurat aktif · sisa {formatDuration(Math.max(0, bypassKb.sisaMs ?? 0))}
+                </p>
+                <dl className="text-[11px] text-ink-muted space-y-0.5">
+                  <div>Berlaku untuk: <span className="text-ink-soft">{bypassKb.batchId ? <>kampanye <code className="font-mono">{bypassKb.batchId}</code></> : 'semua pesan antrean sesi ini'}</span></div>
+                  <div>Sampai: <span className="text-ink-soft">{new Date(bypassKb.sampai).toLocaleString('id-ID')}</span></div>
+                  {bypassKb.alasan && <div>Alasan: <span className="text-ink-soft">{bypassKb.alasan}</span></div>}
+                  {bypassKb.olehNama && <div>Oleh: <span className="text-ink-soft">{bypassKb.olehNama}</span></div>}
+                </dl>
+                <button type="button" onClick={() => simpanBypassKb(false)} disabled={savingBypassKb} className={`${tombolSekunder} w-full sm:w-auto`}>
+                  {savingBypassKb ? <Loader2 size={13} className="animate-spin" /> : <XCircle size={13} />}
+                  Matikan sekarang
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-md border border-line bg-surface-sunken p-3">
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold text-ink">Bypass darurat</span>
+                  <span className="block text-[11px] text-ink-muted leading-snug">Kirim melewati kuota ini selama 1–24 jam, untuk semua pesan atau satu kampanye. Mati sendiri.</span>
+                </span>
+                <button type="button" onClick={bukaBypassKb} disabled={!selectedSessionId} className={`${tombolSekunder} shrink-0`}>
+                  <Timer size={13} />
+                  Bypass darurat…
+                </button>
+              </div>
+            )}
             <p className={paragraf}>
               <strong className="text-ink-soft">Kontak baru</strong> = nomor yang belum dikenal sistem: belum pernah mengirim pesan ke nomor ini
               dan tidak punya token kontak tepercaya dari WhatsApp (mis. pernah chat di HP sebelum nomor ditautkan).
@@ -1847,6 +1921,12 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
                     )}
                   </p>
                   <p className="text-[11px] text-ink-muted leading-relaxed">{pauseInfo.detail}</p>
+                  {/kuota kontak (baru|bertanda|berriwayat)/i.test(queueStatus.pauseReason ?? '') && !bypassKb && (
+                    <button type="button" onClick={bukaBypassKb} className="mt-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-line-strong text-ink-soft bg-surface hover:bg-surface-alt transition cursor-pointer">
+                      <Timer size={13} />
+                      Bypass darurat kuota kontak baru…
+                    </button>
+                  )}
                   {queueStatus.pauseBatchOnly && (
                     <p className="text-[11px] text-ink-muted flex items-start gap-1">
                       <Info size={11} className="shrink-0 mt-0.5" />
@@ -1938,6 +2018,99 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         onCancel={() => setConfirmStopAll(false)}
       />
 
+      {/* Bypass darurat kuota kontak baru */}
+      <Modal
+        open={bypassKbOpen}
+        onClose={() => setBypassKbOpen(false)}
+        title="Bypass darurat kuota kontak baru"
+        description={<>Sesi <strong>{selectedSession?.name || selectedSessionId}</strong></>}
+        icon={<div className="p-2.5 rounded-md bg-honey-wash/80 text-honey border border-honey-line/60"><AlertTriangle className="w-5 h-5" /></div>}
+        size="md"
+        busy={savingBypassKb}
+        footer={
+          <>
+            <button type="button" onClick={() => setBypassKbOpen(false)} disabled={savingBypassKb} className="px-4 py-2 bg-surface-alt text-ink-soft rounded-md text-xs font-semibold transition disabled:opacity-50">
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={() => simpanBypassKb(true)}
+              disabled={savingBypassKb || (bypassKbForm.cakupan === 'batch' && !bypassKbForm.batchId)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-semibold bg-honey text-white hover:opacity-90 transition disabled:opacity-50"
+            >
+              {savingBypassKb && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Nyalakan {bypassKbForm.jam} jam
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-ink-muted leading-relaxed">
+            Pesan ke kontak baru tetap dikirim walau kuota per jam/harian habis atau dipotong karena tingkat balasan rendah.
+            Antrean yang tertahan kuota ini langsung dilanjutkan.
+          </p>
+          <ul className="text-[11px] text-ink-muted leading-relaxed list-disc pl-4 space-y-0.5">
+            <li><strong className="text-ink-soft">Tetap berhenti</strong> saat lonjakan blokir, di 2 hari pertama pemanasan, dan saat WhatsApp membatasi kontak baru (error 463/475): di kondisi itu mengirim lebih banyak berujung blokir.</li>
+            <li>Jam kirim, batas kirim per menit/jam/hari, dan pemanasan tetap berlaku.</li>
+            <li>Kontak yang dikirimi tetap tercatat, sehingga sisa kuota setelah bypass berakhir ikut berkurang.</li>
+          </ul>
+
+          <fieldset className="space-y-1.5">
+            <legend className="text-xs font-semibold text-ink mb-1">Lama</legend>
+            <div className="grid grid-cols-3 gap-2">
+              {[1, 4, 24].map((j) => (
+                <label key={j} className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-2 cursor-pointer ${bypassKbForm.jam === j ? 'border-honey-line bg-honey-wash/40 text-ink' : 'border-line text-ink-soft hover:border-line-strong'}`}>
+                  <input type="radio" name="bypass-kb-jam" className="accent-honey" checked={bypassKbForm.jam === j} onChange={() => setBypassKbForm((f) => ({ ...f, jam: j }))} />
+                  {j} jam
+                </label>
+              ))}
+            </div>
+          </fieldset>
+
+          <fieldset className="space-y-2">
+            <legend className="text-xs font-semibold text-ink mb-1">Berlaku untuk</legend>
+            <label className={`flex items-start gap-2.5 rounded-md border p-2.5 cursor-pointer ${bypassKbForm.cakupan === 'batch' ? 'border-honey-line bg-honey-wash/40' : 'border-line hover:border-line-strong'} has-[:disabled]:opacity-60 has-[:disabled]:cursor-not-allowed`}>
+              <input type="radio" name="bypass-kb-cakupan" className="mt-0.5 accent-honey" disabled={batchMenunggu.length === 0}
+                checked={bypassKbForm.cakupan === 'batch'} onChange={() => setBypassKbForm((f) => ({ ...f, cakupan: 'batch', batchId: f.batchId || batchMenunggu[0]?.id || '' }))} />
+              <span className="min-w-0 flex-1 space-y-1.5">
+                <span className="block font-semibold text-ink-soft">Satu kampanye (disarankan)</span>
+                <span className="block text-[11px] text-ink-muted">Kampanye ini didahulukan sampai habis; kampanye lain tetap ikut kuota.</span>
+                {batchMenunggu.length === 0 ? (
+                  <span className="block text-[11px] text-ink-faint">Tidak ada kampanye yang sedang menunggu di sesi ini.</span>
+                ) : (
+                  <select
+                    aria-label="Kampanye"
+                    value={bypassKbForm.batchId}
+                    onChange={(e) => setBypassKbForm((f) => ({ ...f, cakupan: 'batch', batchId: e.target.value }))}
+                    className="w-full h-9 rounded-md border border-line bg-surface px-2 font-mono text-[11px]"
+                  >
+                    {batchMenunggu.map((b) => <option key={b.id} value={b.id}>{b.id} · {b.n} menunggu</option>)}
+                  </select>
+                )}
+              </span>
+            </label>
+            <label className={`flex items-start gap-2.5 rounded-md border p-2.5 cursor-pointer ${bypassKbForm.cakupan === 'semua' ? 'border-honey-line bg-honey-wash/40' : 'border-line hover:border-line-strong'}`}>
+              <input type="radio" name="bypass-kb-cakupan" className="mt-0.5 accent-honey" checked={bypassKbForm.cakupan === 'semua'} onChange={() => setBypassKbForm((f) => ({ ...f, cakupan: 'semua' }))} />
+              <span className="min-w-0">
+                <span className="block font-semibold text-ink-soft">Semua pesan sesi ini</span>
+                <span className="block text-[11px] text-ink-muted">Termasuk kampanye yang masuk selama bypass aktif.</span>
+              </span>
+            </label>
+          </fieldset>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-ink">Alasan <span className="font-normal text-ink-faint">(opsional, tercatat di log)</span></span>
+            <input
+              value={bypassKbForm.alasan}
+              onChange={(e) => setBypassKbForm((f) => ({ ...f, alasan: e.target.value }))}
+              maxLength={200}
+              placeholder="mis. Pengumuman perubahan jadwal ujian"
+              className="w-full h-9 rounded-md border border-line bg-surface px-3"
+            />
+          </label>
+        </div>
+      </Modal>
+
       <ConfirmDialog
         open={confirmBypass}
         variant="warning"
@@ -1960,7 +2133,7 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
           (konfirmasi bypass, jam kirim, Custom) dibuka dari dalamnya, lalu
           muncul lagi setelah dialog itu ditutup. */}
       <Modal
-        open={Boolean(detailAktif) && !confirmBypass && !showJamModal && !showConfigModal}
+        open={Boolean(detailAktif) && !confirmBypass && !showJamModal && !showConfigModal && !bypassKbOpen}
         onClose={() => setParamDetail(null)}
         title={detailAktif?.nama ?? ''}
         icon={detailAktif?.ikon}

@@ -12,7 +12,7 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai, terakhirTerkirimKe, hitungPenerimaBerriwayat, HARI_RIWAYAT_KIRIM } from './db.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai, getBypassKontakBaru, simpanBypassKontakBaru, type BypassKontakBaru, terakhirTerkirimKe, hitungPenerimaBerriwayat, HARI_RIWAYAT_KIRIM } from './db.js';
 import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, bagiAnggaranJeda, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, KALI_DITANDAI, type AntiBanPreset, type AntiBanState, type ModeKontakDitandai, type SumberDikenal } from './antiban.js';
 import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
@@ -36,6 +36,9 @@ const STATUS_DAPAT_DIBATALKAN_SAAT_JALAN = new Set([...STATUS_MENUNGGU, 'pacing'
  * Ditegakkan di sini, bukan di tiap rute, supaya `/messages/send`, retry, dan
  * pemulihan antrean saat restart tidak bisa menjadi celah.
  */
+/** Lama maksimum bypass darurat kuota kontak baru. */
+export const MAKS_JAM_BYPASS_KONTAK_BARU = 24;
+
 function prioritasEfektif(m: { priority?: string; batchId?: string }): 'high' | 'normal' {
   return m.priority === 'high' && !m.batchId ? 'high' : 'normal';
 }
@@ -1457,6 +1460,7 @@ export class SessionManager {
           batasTanpaOptIn: ab.batasTanpaOptIn ?? null,
           modeDitandai: getKontakDitandai(sessionId),
           kaliDitandai: KALI_DITANDAI,
+          bypass: this.statusBypassKontakBaru(sessionId),
           // Jumlah kontak ber-token dari penyimpanan Baileys (bisa tumpang
           // tindih dengan kontakDikenal/inbox). kontakDikenalToken hanya
           // menghitung token yang sudah dicek guard sejak proses berjalan.
@@ -1622,6 +1626,55 @@ export class SessionManager {
     return this.statusJamKirim(sessionId);
   }
 
+  /** Bypass kontak baru yang berlaku untuk pesan dengan batchId ini, atau null. */
+  private bypassKontakBaruUntuk(sessionId: string, batchId?: string | null): BypassKontakBaru | null {
+    const b = getBypassKontakBaru(sessionId);
+    if (!b) return null;
+    return b.batchId && b.batchId !== (batchId ?? null) ? null : b;
+  }
+
+  /** Status bypass kontak baru untuk panel/dashboard. */
+  statusBypassKontakBaru(sessionId: string) {
+    const b = getBypassKontakBaru(sessionId);
+    if (!b) return { aktif: false as const, maksJam: MAKS_JAM_BYPASS_KONTAK_BARU };
+    return { aktif: true as const, ...b, sisaMs: Math.max(0, b.sampai - Date.now()), maksJam: MAKS_JAM_BYPASS_KONTAK_BARU };
+  }
+
+  /**
+   * Bypass darurat kuota kontak baru, berbatas waktu.
+   *
+   * Melewati kuota kontak baru per jam/hari (dan potongan rasio balasan) untuk
+   * semua pesan antrean normal sesi ini, atau hanya satu kampanye. Tetap
+   * berhenti saat lonjakan blokir, di awal warm-up, dan saat WhatsApp
+   * membatasi kontak baru (463/475). Guard lain (jam kirim, batas kirim umum,
+   * warm-up, risiko) tetap berlaku. Mati sendiri setelah `jam` jam.
+   */
+  setKontakBaruBypass(
+    sessionId: string,
+    input: { aktif: boolean; jam?: number; batchId?: string | null; alasan?: string | null; oleh?: { id: string; name?: string | null } | null },
+  ) {
+    if (!input.aktif) {
+      simpanBypassKontakBaru(sessionId, null);
+      console.log(`[session:${sessionId}] 🆕 Bypass kuota kontak baru dimatikan`);
+    } else {
+      const jam = Math.min(MAKS_JAM_BYPASS_KONTAK_BARU, Math.max(1, Math.floor(input.jam ?? 1)));
+      const now = Date.now();
+      simpanBypassKontakBaru(sessionId, {
+        mulai: now,
+        sampai: now + jam * 60 * 60 * 1000,
+        batchId: input.batchId || null,
+        alasan: input.alasan?.trim() || null,
+        olehId: input.oleh?.id ?? null,
+        olehNama: input.oleh?.name ?? null,
+      });
+      console.log(`[session:${sessionId}] 🆕 Bypass kuota kontak baru ${jam} jam${input.batchId ? ` untuk batch ${input.batchId}` : ''}`);
+      // Pesan yang tertahan kuota kontak baru langsung dinilai ulang.
+      this.evaluasiUlangJedaGuard(sessionId, 'Bypass kuota kontak baru dinyalakan');
+      void this.processQueue(sessionId);
+    }
+    return this.getAntiBanStatus(sessionId);
+  }
+
   /** Nyalakan/matikan bypass jam kirim blast untuk satu sesi. */
   setJamKirimBypass(sessionId: string, aktif: boolean) {
     this.setJamKirimSetelan(sessionId, { bypass: aktif });
@@ -1682,6 +1735,8 @@ export class SessionManager {
         // inbox dan tctoken bisa tumpang tindih (kebanyakan kontak yang pernah chat juga ber-token).
         kontakDikenal: { inbox: kb.kontakDikenal, tctoken: kb.kontakBerToken ?? kb.kontakDikenalToken },
         kontakRiwayat: kb.kontakRiwayat ?? null,
+        // Bypass darurat berbatas waktu (lihat setKontakBaruBypass).
+        bypass: kb.bypass,
       },
       // Perlakuan batch bertanda "penerima sudah mengenal nomor ini" (optIn).
       kontakDitandai: {
@@ -1728,6 +1783,7 @@ export class SessionManager {
         ubahCustom: opsi.isAdmin,
         ubahJamKirim: true,
         ubahKontakDitandai: true,
+        bypassKontakBaru: true,
       },
     };
   }
@@ -1882,7 +1938,17 @@ export class SessionManager {
           const activeBatches = Array.from(new Set(candidateIndices.map((i) => normalQueue[i].batchId || 'standalone')));
           let targetIdx = candidateIndices[0];
 
-          if (activeBatches.length > 1) {
+          // Kampanye yang diberi bypass darurat kuota kontak baru didahulukan
+          // sampai habis. Tanpa ini giliran bergilir jatuh ke kampanye lain yang
+          // masih tertahan kuota, guard menjeda SELURUH antrean sesi, dan pesan
+          // darurat ikut tertahan di belakangnya.
+          const batchBypass = getBypassKontakBaru(sessionId)?.batchId ?? null;
+          const idxBypass = batchBypass ? candidateIndices.find((i) => normalQueue[i].batchId === batchBypass) : undefined;
+
+          if (idxBypass !== undefined) {
+            targetIdx = idxBypass;
+            this.lastServedBatchPerSession.set(sessionId, batchBypass!);
+          } else if (activeBatches.length > 1) {
             const lastBatch = this.lastServedBatchPerSession.get(sessionId);
             const lastIdx = lastBatch ? activeBatches.indexOf(lastBatch) : -1;
             const nextBatch = activeBatches[(lastIdx + 1) % activeBatches.length];
@@ -2076,9 +2142,10 @@ export class SessionManager {
             await this.muatTokenKontak(sessionId, ab, msg.to);
             this.muatRiwayatKontak(sessionId, ab, msg.to);
             const modeDitandai = getKontakDitandai(sessionId);
+            const bypass = this.bypassKontakBaruUntuk(sessionId, msg.batchId);
             const kb = ab.kontakBaru.canSend(
               msg.to,
-              this.konteksKontakBaru(ab, { ditandai: Boolean(msg.optIn), modeDitandai }),
+              { ...this.konteksKontakBaru(ab, { ditandai: Boolean(msg.optIn), modeDitandai }), bypass: Boolean(bypass) },
             );
             const kbCfg = ab.kontakBaru.getConfig();
             const alasanLolos = (() => {
@@ -2086,6 +2153,10 @@ export class SessionManager {
               if (kb.kategori === 'tctoken') return 'Kontak dikenal (punya token kontak tepercaya WhatsApp)';
               if (kb.metrics.enabled === false) return 'Anggaran kontak baru tidak aktif';
               if (kb.metrics.sudahDihitung) return 'Nomor ini sudah dihitung dalam 24 jam terakhir';
+              if (bypass) {
+                const jam = new Date(bypass.sampai).toLocaleTimeString('id-ID', { timeZone: ZONA_JAM_KIRIM, hour: '2-digit', minute: '2-digit' });
+                return `Bypass darurat kuota kontak baru aktif sampai ${jam}${bypass.alasan ? ` (${bypass.alasan})` : ''}`;
+              }
               if (kb.kategori === 'ditandai' && kb.metrics.kelonggaranAktif && modeDitandai === 'batasUmum') return 'Batch bertanda "penerima sudah mengenal": ikut batas umum sesi';
               const label = !kb.metrics.kelonggaranAktif
                 ? 'Kontak baru masih dalam kuota'
@@ -2099,7 +2170,7 @@ export class SessionManager {
               guard: 'kontakBaru',
               decision: kb.allowed ? 'allow' : 'block',
               reason: kb.allowed ? alasanLolos : kb.reason ?? 'Kuota kontak baru habis',
-              metrics: { ...kb.metrics, kategori: kb.kategori, optIn: Boolean(msg.optIn) },
+              metrics: { ...kb.metrics, kategori: kb.kategori, optIn: Boolean(msg.optIn), ...(bypass ? { bypassSampai: bypass.sampai, bypassBatchId: bypass.batchId } : {}) },
               threshold: {
                 maxPerHari: ab.batasTanpaOptIn?.maxPerHari ?? kbCfg.maxPerHari,
                 maxPerJam: ab.batasTanpaOptIn?.maxPerJam ?? kbCfg.maxPerJam,

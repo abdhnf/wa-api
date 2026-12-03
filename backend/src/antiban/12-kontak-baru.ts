@@ -107,6 +107,13 @@ export interface KonteksKontakBaru {
   ditandai?: boolean;
   /** Mode perlakuan batch bertanda (setelan sesi). */
   modeDitandai?: ModeKontakDitandai;
+  /**
+   * Bypass darurat berlaku untuk pesan ini (sudah dicek cakupan & waktunya
+   * oleh pemanggil). Melewati kuota per jam/hari dan potongan rasio balasan,
+   * TIDAK melewati penghentian total (lonjakan blokir, awal warm-up) maupun
+   * pembatasan resmi WhatsApp 463/475.
+   */
+  bypass?: boolean;
 }
 
 export interface FaktorAnggaran {
@@ -322,7 +329,9 @@ export class KontakBaruGuard {
     const terpakai = this.kirim.filter((c) => now - c.pada < MS.DAY && !this.berkredit(c));
     const terpakaiJam = terpakai.filter((c) => now - c.pada < MS.HOUR);
 
-    // Penghentian total berlaku untuk SEMUA kontak baru, bertanda atau tidak.
+    // Penghentian total berlaku untuk SEMUA kontak baru, bertanda atau tidak,
+    // termasuk saat bypass darurat: di kondisi ini kiriman ke nomor asing
+    // paling mungkin berujung blokir permanen.
     if (hari === 0) {
       let reason = 'Kontak baru belum diizinkan';
       let retryInMs = MS.HOUR;
@@ -333,7 +342,25 @@ export class KontakBaruGuard {
         reason = 'Kontak baru belum diizinkan: nomor masih awal masa warm-up';
         retryInMs = ctx.msKeHariBerikut;
       }
-      return { allowed: false, reason, retryInMs, kategori, metrics: { ...dasar, hari, jam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor } };
+      if (ctx.bypass) reason += ' (bypass darurat tidak berlaku)';
+      return { allowed: false, reason, retryInMs, kategori, metrics: { ...dasar, bypass: Boolean(ctx.bypass), hari, jam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor } };
+    }
+
+    if (ctx.bypass) {
+      // WhatsApp sendiri sudah membatasi kontak baru (463/475): mengirim lebih
+      // banyak sekarang memperpanjang atau memperberat sanksinya.
+      const sanksiSampai = this.kelonggaranDicabutSampai && this.kelonggaranDicabutSampai > now ? this.kelonggaranDicabutSampai : null;
+      const metricsBypass = { ...dasar, bypass: true, hari, jam, terpakaiHari: terpakai.length, terpakaiJam: terpakaiJam.length, ...faktor };
+      if (sanksiSampai) {
+        return {
+          allowed: false,
+          reason: 'Bypass darurat tidak berlaku: WhatsApp sedang membatasi kontak baru (463/475)',
+          retryInMs: sanksiSampai - now,
+          kategori,
+          metrics: metricsBypass,
+        };
+      }
+      return { allowed: true, retryInMs: 0, kategori, metrics: metricsBypass };
     }
 
     // Mode batas umum: batch bertanda tidak dibatasi anggaran kontak baru.

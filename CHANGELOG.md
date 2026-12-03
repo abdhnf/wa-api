@@ -5,6 +5,21 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — bypass darurat kuota kontak baru
+
+### Added
+
+- Bypass darurat kuota kontak baru per sesi, berbatas waktu 1-24 jam:
+  `PUT /api/v1/sessions/:id/antiban/kontak-baru-bypass`
+  (`{enabled, jam, batchId?, alasan?}`). Kolom baru `sessions.kontak_baru_bypass`.
+  - Cakupan satu kampanye (`batchId`, kampanye itu didahulukan di antrean) atau semua pesan sesi.
+  - Melewati kuota per jam/hari dan potongan rasio balasan. Tetap menahan: lonjakan blokir,
+    2 hari pertama warm-up, sanksi 463/475, jam kirim, batas kirim umum, warm-up.
+  - Mati sendiri; status di `GET /antiban` dan `/antiban/settings` (`kontakBaru.bypass`,
+    `izin.bypassKontakBaru`); pesan yang lolos tercatat di log keputusan beserta alasan.
+- Live Monitor: status "Bypass" di baris Kuota kontak baru, tombol "Bypass darurat…" di dialog
+  detail dan di banner jeda kuota kontak baru, dialog pilih lama/cakupan/alasan, "Matikan sekarang".
+
 ## [Unreleased] — chatbot pakai template, audit chatbot & webhook, tata ulang halaman
 
 ### Added

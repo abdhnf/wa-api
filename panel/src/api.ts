@@ -475,6 +475,20 @@ export async function apiSetJamKirimBypass(sessionId: string, enabled: boolean) 
   });
 }
 
+/**
+ * Bypass darurat kuota kontak baru (1-24 jam). `batchId` membatasinya ke satu
+ * kampanye; kosong = semua pesan antrean normal sesi.
+ */
+export async function apiSetKontakBaruBypass(
+  sessionId: string,
+  body: { enabled: boolean; jam?: number; batchId?: string | null; alasan?: string | null },
+) {
+  return request(`/sessions/${sessionId}/antiban/kontak-baru-bypass`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
 export async function apiRetryMessage(messageId: string) {
   return request(`/messages/${messageId}/retry`, {
     method: 'POST',

@@ -11,7 +11,7 @@ import { requireJwt, requireAuth } from '../auth.js';
 import { db, getUserById, ringkasanBatch } from '../db.js';
 import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
-import { antiBanSettingsSchema, kontakDikenalSchema, parseBody } from './schemas.js';
+import { antiBanSettingsSchema, bypassKontakBaruSchema, kontakDikenalSchema, parseBody } from './schemas.js';
 import { normalisasiNomor } from '../phone.js';
 import { engine, manager } from './konteks.js';
 import type { FastifyInstance } from 'fastify';
@@ -313,6 +313,39 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
 
     const antiBan = manager.setJamKirimBypass(id, body.enabled);
     return { success: true, sessionId: id, antiBan };
+  });
+
+  /**
+   * Bypass darurat kuota kontak baru, berbatas waktu (1-24 jam), untuk semua
+   * pesan sesi atau satu kampanye. Pemilik sesi boleh, sama seperti bypass jam
+   * kirim. Tidak melewati lonjakan blokir, awal warm-up, dan 463/475.
+   */
+  app.put('/api/v1/sessions/:id/antiban/kontak-baru-bypass', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const tolak = tolakSesi(req.apiKeyUser, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+
+    const parsed = parseBody(bypassKontakBaruSchema, req.body || {});
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    const d = parsed.data;
+    if (d.enabled && d.batchId) {
+      const tolakB = tolakBatch(req.apiKeyUser, d.batchId);
+      if (tolakB) return reply.code(tolakB.code).send(tolakB.body);
+    }
+
+    const sebelum = manager.getAntiBanStatus(id);
+    if (!sebelum) return reply.code(404).send({ error: 'Session tidak ditemukan' });
+    catatNilaiSebelum(req, { kontakBaruBypass: manager.statusBypassKontakBaru(id) });
+
+    const user = req.apiKeyUser!;
+    const antiBan = manager.setKontakBaruBypass(id, {
+      aktif: d.enabled,
+      jam: d.jam,
+      batchId: d.batchId ?? null,
+      alasan: d.alasan ?? null,
+      oleh: { id: user.id, name: user.name ?? null },
+    });
+    return { success: true, sessionId: id, bypass: manager.statusBypassKontakBaru(id), antiBan };
   });
 
   app.post('/api/v1/sessions', { preHandler: requireAuth }, async (req, reply) => {

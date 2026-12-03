@@ -764,6 +764,19 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
   response: '{"jendela": {"mulai": 7,"selesai": 21},"zona":"Asia/Jakarta","msSampaiBuka": 10440000,"bypass": true}',
  },
  {
+  method: 'PUT',
+  path: '/sessions/:id/antiban/kontak-baru-bypass',
+  desc: 'Bypass darurat kuota kontak baru, selalu berbatas waktu: jam 1-24 (wajib saat enabled=true). batchId = hanya kampanye itu (didahulukan di antrean sampai habis); kosong = semua pesan antrean normal sesi. Melewati kuota per jam/hari dan potongan rasio balasan; TIDAK melewati lonjakan blokir, 2 hari pertama warm-up, sanksi 463/475, jam kirim, batas kirim umum, dan warm-up. Antrean yang tertahan kuota langsung dinilai ulang. alasan (opsional, maks. 200) tercatat di log keputusan. enabled=false mematikan. Boleh untuk pemilik sesi; batchId harus milik Anda.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X PUT ${API_BASE}/sessions/sess-mttrskn5/antiban/kontak-baru-bypass \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"enabled":true,"jam":4,"batchId":"cmp_123","alasan":"Pengumuman darurat"}' \\\n
+ | jq .bypass`,
+  body: '{\n"enabled": true,\n"jam": 4,\n"batchId": "cmp_123",\n"alasan": "Pengumuman darurat"\n}',
+  response: '{"aktif":true,"mulai":1764750000000,"sampai":1764764400000,"batchId":"cmp_123","alasan":"Pengumuman darurat","olehId":"usr_1","olehNama":"Admin","sisaMs":14400000,"maksJam":24}',
+ },
+ {
   method: 'GET',
   path: '/sessions/:id/contact-graph/batch/:batchId',
   desc: 'USANG: Contact Graph tidak lagi dipakai di jalur kirim (digantikan anggaran kontak baru). Endpoint dipertahankan untuk kompatibilitas.',
