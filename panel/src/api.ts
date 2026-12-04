@@ -164,6 +164,17 @@ export async function apiReconnectSession(id: string) {
   });
 }
 
+/**
+ * Pindahkan antrean blast sesi yang putus ke sesi lain sekarang juga.
+ * `targetSessionId: 'auto'` = disebar lewat aturan Auto-Rotate (pool, sticky).
+ */
+export async function apiMoveQueue(id: string, targetSessionId: string, batchId?: string) {
+  return request(`/sessions/${id}/queue/move`, {
+    method: 'POST',
+    body: JSON.stringify(batchId ? { targetSessionId, batchId } : { targetSessionId }),
+  });
+}
+
 export async function apiRepairSession(id: string, name?: string, phone?: string) {
   return request(`/sessions/${id}/pair`, {
     method: 'POST',
@@ -558,6 +569,8 @@ export async function apiUpdateAutoRotateSettings(payload: {
   rotateOn463?: boolean;
   stickySession?: boolean;
   poolSessions?: string[];
+  /** Pindahkan antrean yang tertahan saat sesi putus lama (default mati). */
+  pindahSaatPutus?: boolean;
 }) {
   return request('/autorotate/settings', {
     method: 'PATCH',

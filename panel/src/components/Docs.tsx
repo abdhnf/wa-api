@@ -637,12 +637,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  {
   method: 'GET',
   path: '/sessions/:id/queue/status',
-  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, status jeda, dan hitungan per status. pauseSource menunjukkan asal jeda: manual (operator) atau guard (anti-ban); null bila tidak dijeda. Klien sebaiknya hanya menawarkan "Lanjutkan" untuk jeda manual. pauseBatchOnly=true berarti jeda hanya menahan pesan ber-batchId (jeda jam kirim); pesan satuan tetap jalan.',
+  desc: 'Status antrean pengiriman sesi: jumlah pesan menunggu, status jeda, dan hitungan per status. pauseSource menunjukkan asal jeda: manual (operator) atau guard (anti-ban); null bila tidak dijeda. Klien sebaiknya hanya menawarkan "Lanjutkan" untuk jeda manual. pauseBatchOnly=true berarti jeda hanya menahan pesan ber-batchId (jeda jam kirim); pesan satuan tetap jalan. koneksi berisi catatan selama sesi tidak tersambung (status connecting = menyambung ulang otomatis, disconnected/logged_out = butuhTindakan), null bila tersambung; tertahanKoneksi=true berarti ada pesan menunggu dan sesi sedang putus. Ini bukan jeda: antrean lanjut sendiri sekitar 15 detik setelah sesi tersambung. pindahOtomatis.aktif = switch Auto-Rotate "pindahkan antrean saat sesi putus lama" nyala; pindahOtomatis.pada = perkiraan waktu pemindahan (epoch ms). bisaDipindah = jumlah pesan blast yang bisa dipindah lewat /queue/move.',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X GET ${API_BASE}/sessions/sess-mttrskn5/queue/status \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"sessionId":"sess-mttrskn5","isPaused": true,"pauseReason":"Batas per jam tercapai","pauseAll": false,"pauseSource":"guard","pauseBatchOnly": false,"pendingCount": 4,"priorityPendingCount": 0,"autoResumeInMs": 1200000,"byStatus":{"queued":4,"sent":120},"totalMessages": 124}',
+  response: '{"sessionId":"sess-mttrskn5","isPaused": true,"pauseReason":"Batas per jam tercapai","pauseAll": false,"pauseSource":"guard","pauseBatchOnly": false,"pendingCount": 4,"priorityPendingCount": 0,"autoResumeInMs": 1200000,"byStatus":{"queued":4,"sent":120},"totalMessages": 124,"koneksi": null,"tertahanKoneksi": false,"pindahOtomatis":{"aktif": false,"pada": null},"bisaDipindah": 4}',
  },
  {
   method: 'POST',
@@ -676,6 +676,19 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
   response: '{"success": true,"cleared": 4}',
+ },
+ {
+  method: 'POST',
+  path: '/sessions/:id/queue/move',
+  desc: 'Tindakan darurat saat sesi putus: pindahkan pesan blast yang menunggu ke sesi lain sekarang juga. targetSessionId = ID sesi tujuan (harus tersambung dan milik Anda) atau "auto" (disebar per pesan lewat aturan Auto-Rotate: pool, sticky session, warm-up/timelock 463, strategi). batchId opsional = hanya blast itu. Antrean prioritas (balasan chatbot/operator) tidak ikut. Guard anti-ban sesi tujuan tetap berlaku. Pesan yang sedang diproses ikut dipindah setelah dikembalikan ke antrean. Memancarkan webhook queue.moved.',
+  auth: 'JWT atau X-API-Key',
+  curl: `curl -s -X POST ${API_BASE}/sessions/sess-mttrskn5/queue/move \\\n
+ -H"X-API-Key: ${getUserApiKey()}" \\\n
+ -H"Content-Type: application/json" \\\n
+ -d '{"targetSessionId":"auto"}' \\\n
+ | jq .`,
+  body: '{\n"targetSessionId":"auto",\n"batchId":"camp_123"\n}',
+  response: '{"success": true,"dari":"sess-mttrskn5","sebab":"manual","perTujuan":{"sess-b":3,"sess-c":2},"dipindah": 5,"tetap": 0,"tetapPrioritas": 1,"batchIds":["camp_123"],"catatan": null}',
  }, ],
  },
  {
@@ -1095,14 +1108,16 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
  ],
  notes: [
  'Header setiap kiriman: X-WA-Webhook-Id (ID webhook pengirim, untuk memilih secret yang tepat), X-WA-Event, X-WA-Delivery (unik per pemancaran, sama dengan deliveryId di payload), X-WA-Idempotency-Key (stabil untuk kejadian yang sama), X-WA-Retry-Count (0 = percobaan pertama), X-WA-Timestamp, X-WA-Signature.',
- 'Dedupe di penerima pakai X-WA-Idempotency-Key, bukan X-WA-Delivery. Kuncinya diturunkan dari isi kejadian (msg_<sesi>_<waMessageId>, ack_<sesi>_<waMessageId>_<status>, sess_<sesi>_<status>_<waktu>), jadi pesan yang dikirim ulang setelah reconnect menghasilkan kunci yang sama.',
+ 'Dedupe di penerima pakai X-WA-Idempotency-Key, bukan X-WA-Delivery. Kuncinya diturunkan dari isi kejadian (msg_<sesi>_<waMessageId>, ack_<sesi>_<waMessageId>_<status>, sess_<sesi>_<status>_<waktu>, stall_<sesi>_<since>, move_<sesi>_<waktu>), jadi pesan yang dikirim ulang setelah reconnect menghasilkan kunci yang sama.',
  'Secret bersifat per webhook. Bila satu penerima menerima kiriman dari beberapa webhook, petakan X-WA-Webhook-Id ke secret masing-masing. Jangan dedupe hanya dengan deliveryId — satu event bisa masuk ke beberapa webhook dengan deliveryId sama tetapi tanda tangan berbeda; kuncinya X-WA-Webhook-Id + X-WA-Delivery.',
  'Tanda tangan: sha256=HMAC_SHA256(secret, `${timestamp}.${body}`). Tolak bila selisih timestamp lebih dari 300 detik.',
  'Percobaan ulang: 1m → 5m → 30m → 2h → 6h, maksimal 5 kali. HTTP 4xx (selain 408/429) dianggap permanen.',
  'Masa simpan body: setelah pengiriman selesai, body dikosongkan setelah WEBHOOK_PAYLOAD_RETENTION_HOURS jam (default 24). Barisnya tetap ada sebagai jejak audit. Pengiriman gagal yang lebih lama dari itu tidak bisa diulang — endpoint retry membalas 409, bukan 404.',
  'session.status hanya dipancarkan untuk perubahan yang bertahan (jeda minimum 30 detik), supaya koneksi yang naik-turun tidak membanjiri penerima.',
+ 'queue.stalled: antrean sesi tertahan karena sesi terputus. Dipancarkan sekali per kejadian putus: langsung bila sesi butuh tindakan (logout, reconnect dihentikan), atau setelah 30 menit bila sesi masih menyambung ulang. data: {sessionId, status, reason, needsAction, since, pending, pendingPriority, batchIds}. Pemilik sesi juga mendapat email bila SMTP aktif.',
+ 'queue.moved: antrean blast dipindah dari sesi yang putus ke sesi lain, otomatis (switch Auto-Rotate, default mati) atau manual (/queue/move). data: {fromSessionId, cause (auto|manual), moved, byTarget, remaining, remainingPriority, batchIds, note, at}.',
  'Filter isi pesan memakai istilah yang sama dengan aturan chatbot: exact (sama persis), contains (mengandung), keyword (daftar dipisah koma, salah satu cocok sebagai kata utuh), regex (pola, tidak peka huruf besar). Tanpa filter, semua pesan diteruskan.',
- 'Filter hanya dinilai untuk event yang membawa pesan (message.received). message.status dan session.status tetap terkirim karena tidak punya teks untuk dicocokkan. Pesan bergambar dinilai dari caption-nya; pesan tanpa teks sama sekali tidak lolos filter.',
+ 'Filter hanya dinilai untuk event yang membawa pesan (message.received). message.status, session.status, queue.stalled, dan queue.moved tetap terkirim karena tidak punya teks untuk dicocokkan. Pesan bergambar dinilai dari caption-nya; pesan tanpa teks sama sekali tidak lolos filter.',
  ],
  },
  {
@@ -1509,12 +1524,12 @@ lengkap dengan status koneksi dan jumlah antrean per sesi.`,
   curl: `curl -s -X GET ${API_BASE}/autorotate/settings \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n
  | jq .`,
-  response: '{"settings": {"enabled": true,"strategy":"least_loaded"}}',
+  response: '{"settings": {"enabled": true,"strategy":"least_loaded","rotateOnDisconnect": true,"stickySession": true,"poolSessions": [],"pindahSaatPutus": false}}',
  },
  {
   method: 'PATCH',
   path: '/autorotate/settings',
-  desc: 'Update konfigurasi Auto-Rotate akun: aktifkan/nonaktifkan, pilih strategi, dan atur daftar sesi dalam pool.',
+  desc: 'Update konfigurasi Auto-Rotate akun: aktifkan/nonaktifkan, pilih strategi, dan atur daftar sesi dalam pool. rotateOnLimit/rotateOnDisconnect/rotateOn463 hanya berlaku untuk pesan BARU. pindahSaatPutus (default false) memindahkan pesan yang sudah mengantre di sesi yang putus: setelah 30 menit menyambung ulang, atau langsung bila logout/reconnect dihentikan; hanya pesan Auto-Rotate (atau ke sesi tertentu bila enabled + rotateOnDisconnect).',
   auth: 'JWT atau X-API-Key',
   curl: `curl -s -X PATCH ${API_BASE}/autorotate/settings \\\n
  -H"X-API-Key: ${getUserApiKey()}" \\\n

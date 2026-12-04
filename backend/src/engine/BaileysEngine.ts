@@ -586,7 +586,11 @@ export class BaileysEngine {
     const socket = await this.createSocket(sessionId);
     this.active.set(sessionId, {
       socket,
-      info: this.infoFor(sessionId),
+      // Status dari DB bisa basi ('connected' dari sebelum restart). Socket
+      // yang baru dibuat belum terbuka; event `open` yang menjadikannya
+      // 'connected'. Tanpa ini antrean yang dipulihkan saat startup mengira
+      // sesi sudah siap dan pesannya gagal terkirim.
+      info: { ...this.infoFor(sessionId), status: 'connecting' },
       lastSeenAt: Date.now(),
     });
   }
@@ -636,8 +640,18 @@ export class BaileysEngine {
     return cleanId.replace(/[^0-9]/g, '').replace(/^0/, '62');
   }
 
+  /**
+   * Siap dipakai = sudah tertaut DAN socket sedang terbuka.
+   *
+   * `socket.user` saja tidak cukup: di Baileys nilainya diambil dari
+   * `creds.me`, yang sudah terisi untuk sesi tertaut walau socket sedang
+   * tertutup atau baru menyambung. Dulu kiriman selama reconnect tetap dicoba
+   * ke socket tertutup dan pesannya dicatat gagal. `info.status` hanya menjadi
+   * 'connected' di event `open`, dan kembali 'connecting'/'disconnected' saat
+   * koneksi ditutup.
+   */
   private isReady(s: ActiveSession): boolean {
-    return s.socket.user !== undefined;
+    return s.socket.user !== undefined && s.info.status === 'connected';
   }
 
   // ---------- WhatsAppEngine impl ----------

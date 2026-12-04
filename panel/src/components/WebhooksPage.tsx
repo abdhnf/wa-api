@@ -41,7 +41,7 @@ interface DeliveryItem {
   idempotencyKey?: string | null;
 }
 
-const SEMUA_EVENT = ['message.received', 'message.status', 'session.status'];
+const SEMUA_EVENT = ['message.received', 'message.status', 'session.status', 'queue.stalled', 'queue.moved'];
 
 /**
  * Waktu dari server ke jam lokal.

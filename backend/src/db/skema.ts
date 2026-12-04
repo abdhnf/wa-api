@@ -502,6 +502,8 @@ function seedDefaultSettings(): void {
     autorotate_rotate_on_463: 'true',
     autorotate_sticky_session: 'true',
     autorotate_pool_sessions: '[]',
+    // Pindahkan antrean yang tertahan sesi putus lama ke sesi lain. Default MATI.
+    autorotate_pindah_saat_putus: 'false',
   };
   const stmt = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(defaults)) {

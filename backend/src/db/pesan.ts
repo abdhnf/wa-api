@@ -200,24 +200,56 @@ export function updateMessageStatus(
 
 
 /**
- * Kembalikan pesan `pacing` ke `queued` karena antrean dijeda tepat sebelum
- * pesan itu dikirim.
+ * Kembalikan pesan `pacing`/`sending` ke `queued` karena pesan itu belum
+ * pernah keluar ke WhatsApp: antrean dijeda tepat sebelum dikirim, atau sesi
+ * putus dan engine menolak sebelum menyentuh jaringan.
  *
- * `updateMessageStatus` menolak langkah ini (peringkat pacing > queued). Di sini
- * mundurnya disengaja: pesan belum pernah keluar ke WhatsApp. Hanya baris yang
- * masih `pacing` yang diubah, supaya status lain tidak ikut tertimpa.
+ * `updateMessageStatus` menolak langkah ini (peringkat pacing/sending >
+ * queued). Di sini mundurnya disengaja. Hanya baris yang masih `pacing` atau
+ * `sending` yang diubah, supaya status lain tidak ikut tertimpa. Pemanggil
+ * WAJIB yakin pesan belum terkirim; kegagalan di tengah pengiriman tidak
+ * boleh lewat sini.
  */
 export function kembalikanKeAntrean(id: string): void {
   const row = db.prepare('SELECT status, payload, session_id, user_id, wa_message_id, batch_id, recipient FROM messages WHERE id = ?').get(id) as any;
-  if (!row || row.status !== 'pacing') return;
+  if (!row || (row.status !== 'pacing' && row.status !== 'sending')) return;
   let payload = row.payload;
   try {
     const obj = JSON.parse(row.payload);
     obj.status = 'queued';
     payload = JSON.stringify(obj);
   } catch {}
-  db.prepare("UPDATE messages SET status = 'queued', payload = ? WHERE id = ? AND status = 'pacing'").run(payload, id);
-  beritahuPerubahanStatus(row, id, 'pacing', 'queued');
+  db.prepare("UPDATE messages SET status = 'queued', payload = ? WHERE id = ? AND status IN ('pacing', 'sending')").run(payload, id);
+  beritahuPerubahanStatus(row, id, row.status, 'queued');
+}
+
+/**
+ * Pindahkan pesan yang masih menunggu (`queued`/`pending`) ke sesi lain dan
+ * catat riwayatnya di payload. `session_id` di kolom DAN di payload diubah,
+ * karena pemulihan antrean saat restart membaca payload.
+ *
+ * @returns true bila baris benar-benar dipindah (status masih menunggu).
+ */
+export function pindahkanPesanKeSesi(
+  id: string,
+  sesiBaru: string,
+  catatan: { dari: string; waktu: number; sebab: 'auto' | 'manual' },
+): boolean {
+  const row = db.prepare("SELECT payload FROM messages WHERE id = ? AND status IN ('queued', 'pending')").get(id) as
+    | { payload: string }
+    | undefined;
+  if (!row) return false;
+  let payload = row.payload;
+  try {
+    const obj = JSON.parse(row.payload);
+    obj.sessionId = sesiBaru;
+    obj.riwayatPindah = [...(Array.isArray(obj.riwayatPindah) ? obj.riwayatPindah : []), { ...catatan, ke: sesiBaru }];
+    payload = JSON.stringify(obj);
+  } catch {}
+  const res = db
+    .prepare("UPDATE messages SET session_id = ?, payload = ? WHERE id = ? AND status IN ('queued', 'pending')")
+    .run(sesiBaru, payload, id) as { changes?: number };
+  return Boolean(res?.changes);
 }
 
 export function resetStuckMessages(): number {

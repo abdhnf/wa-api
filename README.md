@@ -249,6 +249,29 @@ Ketika backend dijalankan untuk pertama kali pada database yang baru/kosong, sis
    Pairing lewat kode 8 digit belum didukung.
 4. Setelah terhubung (`connected`), sesi otomatis tersimpan dan akan dipulihkan secara otomatis (*auto-restore*) jika server direstart.
 
+**Antrean saat sesi terputus.** Pesan tidak dibuang dan antrean tidak dijeda:
+- Sesi menyambung ulang otomatis. Sekitar 15 detik setelah tersambung, antrean lanjut sendiri (kecepatan diturunkan
+  sementara oleh throttle reconnect). Penjaga antrean memeriksa tiap 60 detik sebagai jaring pengaman, juga setelah restart.
+- Pesan yang sesinya putus **sebelum** dikirim (saat jeda antar pesan) dikembalikan ke antrean, tidak dicatat gagal dan
+  tidak menaikkan skor risiko. Setelah 3 kali berturut-turut baru ditandai `failed`.
+- Pesan yang koneksinya putus **di tengah** pengiriman ditandai `failed` dengan alasan "Status tidak pasti" dan tidak
+  dikirim ulang otomatis, supaya penerima tidak mendapat pesan dobel. Cek di WhatsApp sebelum Retry.
+- `GET /sessions/:id/queue/status` memuat `koneksi` (`connecting` = menyambung ulang; `disconnected`/`logged_out` =
+  `butuhTindakan`) dan `tertahanKoneksi`. Live Monitor dan halaman Blast dashboard menampilkannya sebagai banner dengan
+  tombol **Sambungkan ulang**.
+- Pemilik sesi diberi tahu sekali per kejadian lewat webhook `queue.stalled` dan email (bila SMTP aktif): langsung bila
+  sesi butuh tindakan (logout, reconnect dihentikan), atau setelah 30 menit bila masih menyambung ulang.
+- **Pindah otomatis (switch, default mati).** Pengaturan Auto-Rotate `pindahSaatPutus`: pesan yang sudah mengantre di
+  sesi yang putus dipindah ke sesi sehat di pool setelah 30 menit menyambung ulang, atau langsung bila sesi logout /
+  berhenti menyambung ulang. Hanya pesan yang dikirim lewat Auto-Rotate (`sessionId: "auto"`), atau ke sesi tertentu bila
+  Auto-Rotate dan `rotateOnDisconnect` aktif. Balasan chatbot/operator, blast yang dijeda, dan sesi yang dijeda tidak
+  dipindah. Pemicu failover Auto-Rotate lain (`rotateOn*`) hanya berlaku untuk pesan baru.
+- **Tindakan darurat (tanpa menunggu).** `POST /sessions/:id/queue/move` dengan `{"targetSessionId": "<id>" | "auto",
+  "batchId"?}` memindahkan pesan blast sekarang juga; `auto` memilih tujuan per pesan lewat aturan Auto-Rotate (pool,
+  sticky session, warm-up/timelock 463, strategi). Guard anti-ban sesi tujuan tetap berlaku. Banner di Live Monitor dan
+  halaman Blast dashboard menyediakan Sambungkan ulang, Scan ulang QR, Pindahkan sekarang, Jeda, dan Stop. Tiap
+  pemindahan memancarkan webhook `queue.moved`.
+
 ### Quick Dispatch Test via cURL
 ```bash
 curl -X POST https://wa-api.domain.com/api/v1/messages/send \
@@ -363,7 +386,8 @@ ke sana berakhir `not_registered`. Nomor ditentukan berurutan:
 Webhook dikirim dari antrean (`webhook_deliveries`), bukan dari jalur permintaan
 — penerima yang lambat tidak menahan pemrosesan pesan WhatsApp.
 
-Event yang tersedia: `message.received`, `message.status`, `session.status`.
+Event yang tersedia: `message.received`, `message.status`, `session.status`, `queue.stalled`, `queue.moved`
+(antrean tertahan karena sesi terputus; lihat "Antrean saat sesi terputus" di bagian Siklus Hidup Sesi).
 
 **Cakupan.** Satu webhook tidak harus menerima semua pesan akun. Saat
 mendaftar (`POST /api/v1/webhooks`) atau mengubahnya (`PATCH`):

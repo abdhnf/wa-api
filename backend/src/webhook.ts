@@ -102,6 +102,12 @@ export function hitungIdempotencyKey(event: string, data: Record<string, unknown
       return `ack_${s(data.sessionId)}_${s(data.waMessageId ?? data.messageId)}_${s(data.status)}`;
     case 'session.status':
       return `sess_${s(data.sessionId)}_${s(data.status)}_${s(data.occurredAt)}`;
+    case 'queue.stalled':
+      // Satu kejadian putus = satu event; `since` membedakan kejadian berikutnya.
+      return `stall_${s(data.sessionId)}_${s(data.since)}`;
+    case 'queue.moved':
+      // Tiap pemindahan adalah kejadian tersendiri; `at` membedakannya.
+      return `move_${s(data.fromSessionId)}_${s(data.at)}`;
     default:
       return `evt_${event.replace(/\./g, '_')}_${s(data.sessionId)}`;
   }

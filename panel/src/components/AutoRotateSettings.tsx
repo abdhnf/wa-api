@@ -18,6 +18,8 @@ export const AutoRotateSettings: React.FC<AutoRotateSettingsProps> = ({ showToas
  const [rotateOnDisconnect, setRotateOnDisconnect] = useState(true);
  const [rotateOn463, setRotateOn463] = useState(true);
  const [stickySession, setStickySession] = useState(true);
+ // Default mati: pemindahan antrean yang sudah mengantre harus dinyalakan sendiri.
+ const [pindahSaatPutus, setPindahSaatPutus] = useState(false);
  const [poolSessions, setPoolSessions] = useState<string[]>([]);
 
  const loadData = async () => {
@@ -35,6 +37,7 @@ export const AutoRotateSettings: React.FC<AutoRotateSettingsProps> = ({ showToas
  setRotateOnDisconnect(Boolean(settingsRes.settings.rotateOnDisconnect));
  setRotateOn463(Boolean(settingsRes.settings.rotateOn463));
  setStickySession(Boolean(settingsRes.settings.stickySession));
+ setPindahSaatPutus(settingsRes.settings.pindahSaatPutus === true);
  setPoolSessions(Array.isArray(settingsRes.settings.poolSessions) ? settingsRes.settings.poolSessions : []);
  }
 
@@ -76,6 +79,7 @@ export const AutoRotateSettings: React.FC<AutoRotateSettingsProps> = ({ showToas
  rotateOn463,
  stickySession,
  poolSessions,
+ pindahSaatPutus,
  });
  showToast('Pengaturan Auto-Rotate & Session Pool berhasil disimpan!', 'success');
  loadData();
@@ -201,7 +205,8 @@ export const AutoRotateSettings: React.FC<AutoRotateSettingsProps> = ({ showToas
  Kondisi Pemicu Rotasi Otomatis (Failover Triggers)
  </h4>
  <p className="text-xs text-ink-muted">
- Sistem akan otomatis memindahkan antrean pesan ke nomor berikutnya jika mendeteksi kondisi berikut:
+ Pesan <strong className="text-ink-soft">baru</strong> dialihkan ke nomor lain saat nomor yang diminta mengalami kondisi berikut.
+ Pesan yang sudah terlanjur mengantre tidak ikut dialihkan; untuk itu lihat pengaturan di bawah.
  </p>
 
  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -244,6 +249,24 @@ export const AutoRotateSettings: React.FC<AutoRotateSettingsProps> = ({ showToas
  </div>
  </label>
  </div>
+
+ <label className="flex items-start gap-3 bg-surface-sunken/70 border border-line/80 rounded-md p-3.5 cursor-pointer hover:border-line-strong transition">
+ <input
+ type="checkbox"
+ checked={pindahSaatPutus}
+ onChange={(e) => setPindahSaatPutus(e.target.checked)}
+ className="mt-0.5 rounded border-line-strong text-pine focus:ring-pine w-4 h-4 cursor-pointer"
+ />
+ <div className="text-xs space-y-0.5">
+ <span className="font-semibold text-ink block">Pindahkan antrean yang tertahan saat sesi putus lama</span>
+ <span className="text-[11px] text-ink-muted block leading-relaxed">
+ Pesan yang sudah mengantre di nomor yang putus dipindah ke nomor lain yang sehat di pool: setelah 30 menit menyambung ulang,
+ atau langsung bila nomor logout / berhenti menyambung ulang. Hanya pesan yang dikirim lewat Auto-Rotate, atau ke nomor
+ tertentu bila Auto-Rotate dan "Socket Disconnected" aktif. Balasan chatbot dan blast yang dijeda tidak dipindah.
+ Penerima akan menerima pesan dari nomor lain. Default mati.
+ </span>
+ </div>
+ </label>
  </div>
 
  {/* Card 3: Daftar Sesi dalam Pool */}

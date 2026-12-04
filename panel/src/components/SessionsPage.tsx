@@ -201,7 +201,12 @@ interface Pairing {
   pesan?: string;
 }
 
-export const SessionsPage: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
+export const SessionsPage: React.FC<{
+  isAdmin?: boolean;
+  /** Buka alur scan ulang QR untuk sesi ini begitu daftar sesi termuat (dari Live Monitor / dashboard). */
+  scanUlangId?: string | null;
+  onScanUlangDibuka?: () => void;
+}> = ({ isAdmin = false, scanUlangId = null, onScanUlangDibuka }) => {
   const [sessions, setSessions] = useState<Sesi[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -533,6 +538,17 @@ export const SessionsPage: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false 
       setKonfirmasi({ jenis: 'scan', sesi: s });
     }
   };
+
+  // Permintaan scan ulang dari halaman lain: pakai alur yang sama dengan
+  // tombol Scan QR di baris (konfirmasi dulu bila sesi masih tertaut).
+  useEffect(() => {
+    if (!scanUlangId || loading) return;
+    const s = sessions.find((x) => x.id === scanUlangId);
+    onScanUlangDibuka?.();
+    if (s) konfirmasiScan(s);
+    else showToast('Sesi untuk scan ulang tidak ditemukan di akun ini.', 'error');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanUlangId, loading]);
 
   // -------------------------------------------------------------- render ---
 

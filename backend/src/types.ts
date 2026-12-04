@@ -66,6 +66,15 @@ export interface OutboundMessage {
   waMessageId?: string;
   priority?: 'high' | 'normal';
   /**
+   * Sesi yang diminta pemanggil saat pesan dibuat: `'auto'` (Auto-Rotate)
+   * atau ID sesi tertentu. Menentukan apakah pesan boleh dipindah otomatis
+   * ke sesi lain saat sesinya putus lama. Pesan lama tanpa field ini tidak
+   * pernah dipindah otomatis.
+   */
+  sesiDiminta?: string;
+  /** Riwayat pemindahan antar sesi karena sesi asal terputus. */
+  riwayatPindah?: Array<{ dari: string; ke: string; waktu: number; sebab: 'auto' | 'manual' }>;
+  /**
    * Waktu kejadian per status, epoch milidetik.
    *
    * Diisi saat status BENAR-BENAR berubah — bukan saat kampanye dibuat. Untuk
@@ -110,6 +119,49 @@ export interface QueueSessionStatus {
   byStatus?: Record<string, number>;
   /** Total seluruh pesan sesi ini, termasuk status yang tidak dikenal panel. */
   totalMessages?: number;
+  /**
+   * Catatan koneksi selama sesi tidak tersambung. null = tersambung, atau
+   * putusnya belum tercatat. Sengaja terpisah dari jeda (`isPaused`): antrean
+   * tidak dijeda, ia lanjut sendiri saat sesi tersambung lagi.
+   */
+  koneksi?: KoneksiAntrean | null;
+  /** true = ada pesan menunggu dan sesi sedang tidak tersambung. */
+  tertahanKoneksi?: boolean;
+  /**
+   * Pemindahan otomatis ke sesi lain (switch Auto-Rotate "pindahkan antrean
+   * bila sesi putus lama", default mati). `pada` = perkiraan waktu pemindahan
+   * (epoch ms), null bila switch mati atau sesi tersambung.
+   */
+  pindahOtomatis?: { aktif: boolean; pada: number | null };
+  /** Pesan antrean blast (non-prioritas) yang bisa dipindah manual ke sesi lain. */
+  bisaDipindah?: number;
+}
+
+/** Hasil pemindahan antrean dari satu sesi ke sesi lain. */
+export interface HasilPindahAntrean {
+  dari: string;
+  sebab: 'auto' | 'manual';
+  /** Jumlah pesan yang dipindah per sesi tujuan. */
+  perTujuan: Record<string, number>;
+  dipindah: number;
+  /** Pesan blast yang tetap di sesi asal (tidak memenuhi syarat / tidak ada sesi sehat). */
+  tetap: number;
+  /** Pesan prioritas (balasan chatbot/operator) — tidak pernah dipindah. */
+  tetapPrioritas: number;
+  batchIds: string[];
+  /** Penjelasan singkat bila ada pesan yang tidak dipindah. */
+  catatan: string | null;
+}
+
+/** Status koneksi sesi dari sudut pandang antrean. */
+export interface KoneksiAntrean {
+  /** connecting = menyambung ulang otomatis; disconnected/logged_out = butuh tindakan operator. */
+  status: 'connecting' | 'disconnected' | 'logged_out';
+  /** Awal kejadian putus (epoch ms). */
+  sejak: number;
+  alasan: string | null;
+  /** true = tidak akan pulih sendiri (logout, reconnect dihentikan): perlu Reconnect/scan ulang. */
+  butuhTindakan: boolean;
 }
 
 export interface UserRecord {

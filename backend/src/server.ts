@@ -37,6 +37,9 @@ try {
   await app.listen({ port, host: config.host });
   // Pulihkan antrean pesan yang belum terkirim dari SQLite
   await manager.recoverPendingMessages();
+  // Penjaga antrean: lanjutkan antrean yang berhenti karena sesi putus dan
+  // beri tahu pemilik bila tertahan terlalu lama.
+  manager.mulaiPenjagaAntrean();
   // Retensi `api_logs`: baris audit tidak bisa dihapus pemiliknya, jadi
   // pembersihannya harus dari sisi server. Dijadwalkan setelah listen supaya
   // kegagalannya tidak menghalangi server melayani permintaan.

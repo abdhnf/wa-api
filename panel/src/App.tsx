@@ -71,9 +71,28 @@ function bacaRute(): { halaman: 'utama' | 'lupa-password' | 'reset-password' | '
   return { halaman: 'utama', token: '' };
 }
 
+/**
+ * `?scanUlang=<id sesi>`: tautan dari dashboard blast saat sesi pengirim
+ * terputus. Dibaca sekali lalu dihapus dari URL supaya refresh tidak
+ * membuka alur QR lagi.
+ */
+function ambilScanUlangDariUrl(): string | null {
+  try {
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get('scanUlang');
+    if (!id) return null;
+    url.searchParams.delete('scanUlang');
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    return id;
+  } catch {
+    return null;
+  }
+}
+
 export const App: React.FC = () => {
   const [auth, setAuth] = useState(getStoredAuth());
-  const [activeTab, setActiveTabState] = useState<TabId>(bacaTabTersimpan);
+  const [scanUlangId, setScanUlangId] = useState<string | null>(ambilScanUlangDariUrl);
+  const [activeTab, setActiveTabState] = useState<TabId>(() => (scanUlangId ? 'sessions' : bacaTabTersimpan()));
   const setActiveTab = useCallback((tab: TabId) => {
     setActiveTabState(tab);
     try {
@@ -493,8 +512,18 @@ export const App: React.FC = () => {
 
         <main key={activeTab} className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-4 lg:py-6 pb-24 lg:pb-6 wa-page-transition">
           {activeTab === 'playground' && <Playground onBukaSesi={() => handleSwitchTab('sessions')} />}
-          {activeTab === 'monitor' && <RealtimeMonitor isAdmin={isAdmin} />}
-          {activeTab === 'sessions' && <SessionsPage isAdmin={isAdmin} />}
+          {activeTab === 'monitor' && (
+            <RealtimeMonitor
+              isAdmin={isAdmin}
+              onScanUlang={(id) => {
+                setScanUlangId(id);
+                handleSwitchTab('sessions');
+              }}
+            />
+          )}
+          {activeTab === 'sessions' && (
+            <SessionsPage isAdmin={isAdmin} scanUlangId={scanUlangId} onScanUlangDibuka={() => setScanUlangId(null)} />
+          )}
           {activeTab === 'logs' && <ApiLogsPage isAdmin={isAdmin} showToast={notify} />}
           {activeTab === 'chatbot' && <ChatbotPage showToast={notify} />}
           {activeTab === 'webhooks' && <WebhooksPage showToast={notify} />}

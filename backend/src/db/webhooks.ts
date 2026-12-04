@@ -14,7 +14,7 @@ import type { WebhookRecord } from '../types.js';
 // saat integrasi gagal — urutan percobaan dan alasan tiap kegagalan — hilang.
 
 /** Event yang bisa dilanggan. Divalidasi saat pendaftaran, bukan saat kirim. */
-export const WEBHOOK_EVENTS = ['message.received', 'message.status', 'session.status'] as const;
+export const WEBHOOK_EVENTS = ['message.received', 'message.status', 'session.status', 'queue.stalled', 'queue.moved'] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 
 export interface WebhookDelivery {

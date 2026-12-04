@@ -5,6 +5,44 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 [Semantic Versioning](https://semver.org/lang/id/).
 
 ---
+## [Unreleased] — mitigasi antrean saat sesi terputus
+
+### Fixed
+
+- Antrean berhenti dan tidak jalan lagi setelah sesi tersambung kembali (hanya jalan lagi bila ada pesan baru atau
+  operator menekan Lanjutkan). Sekarang antrean dilanjutkan ±15 detik setelah tersambung, dan penjaga antrean
+  (tiap 60 detik) menjalankan antrean sesi tersambung yang berisi tetapi tidak sedang diproses.
+- Pesan dicatat `failed` bila sesi putus saat jeda antar pesan. Sekarang dicek ulang tepat sebelum kirim dan
+  dikembalikan ke antrean (maks. 3 kali), tanpa dihitung health monitor.
+- Engine menganggap sesi tertaut siap kirim walau socket tertutup (`socket.user` diambil dari creds). Kesiapan
+  kini juga mensyaratkan status `connected`, dan sesi yang dipulihkan saat startup berstatus `connecting` sampai
+  socket terbuka (sebelumnya menyalin status basi dari DB).
+
+### Added
+
+- Error kirim karena koneksi putus di tengah pengiriman ditandai "Status tidak pasti" dan tidak dikirim ulang otomatis.
+- `GET /sessions/:id/queue/status`: field `koneksi` dan `tertahanKoneksi`.
+- Webhook event `queue.stalled` + email ke pemilik sesi, sekali per kejadian putus (langsung bila butuh tindakan,
+  setelah 30 menit bila masih menyambung ulang).
+- Live Monitor: banner "Sesi terputus" dengan tombol Sambungkan ulang. Event baru di daftar Webhooks dan Docs.
+- Pindah antrean ke sesi lain:
+  - Switch Auto-Rotate `pindahSaatPutus` (`autorotate_pindah_saat_putus`, **default mati**): pesan yang sudah
+    mengantre di sesi yang putus dipindah ke sesi sehat di pool setelah 30 menit menyambung ulang, atau langsung bila
+    logout/reconnect dihentikan. Hanya pesan Auto-Rotate (`sesiDiminta: 'auto'`), atau ke sesi tertentu bila
+    Auto-Rotate + `rotateOnDisconnect` aktif. Antrean prioritas, blast yang dijeda, dan sesi yang dijeda tidak disentuh.
+    Tanpa sesi sehat, percobaan diulang tiap 5 menit.
+  - Tindakan darurat `POST /sessions/:id/queue/move` (`{targetSessionId: id | 'auto', batchId?}`): pindah sekarang
+    tanpa menunggu. Tujuan `auto` memakai aturan Auto-Rotate (pool, sticky session, warm-up/timelock, strategi).
+  - Pesan mencatat `sesiDiminta` dan `riwayatPindah`; `session_id` di kolom dan payload ikut diperbarui.
+  - `queue/status` menambah `pindahOtomatis` dan `bisaDipindah`; ringkasan batch menambah `sesiTertahan`.
+  - Webhook `queue.moved`.
+  - Live Monitor: tombol Scan ulang QR (membuka alur QR di Sessions), Pindahkan sekarang (dialog pilih tujuan), Jeda
+    antrean, dan Stop semua di banner. Panel menerima `?scanUlang=<id>` dari dashboard. Switch baru di tab Auto-Rotate.
+
+### Changed
+
+- Teks pemicu failover Auto-Rotate diperjelas: hanya berlaku untuk pesan baru, bukan pesan yang sudah mengantre.
+
 ## [Unreleased] — bypass darurat kuota kontak baru
 
 ### Added

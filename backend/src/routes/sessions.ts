@@ -11,7 +11,7 @@ import { requireJwt, requireAuth } from '../auth.js';
 import { db, getUserById, ringkasanBatch } from '../db.js';
 import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
-import { antiBanSettingsSchema, bypassKontakBaruSchema, kontakDikenalSchema, parseBody } from './schemas.js';
+import { antiBanSettingsSchema, bypassKontakBaruSchema, kontakDikenalSchema, pindahAntreanSchema, parseBody } from './schemas.js';
 import { normalisasiNomor } from '../phone.js';
 import { engine, manager } from './konteks.js';
 import type { FastifyInstance } from 'fastify';
@@ -495,6 +495,42 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     return reply.send(res);
   });
 
+  // Tindakan darurat saat sesi terputus: pindahkan antrean blast ke sesi lain
+  // SEKARANG, tanpa menunggu pindah otomatis. Antrean prioritas (balasan
+  // chatbot/operator) tidak ikut. Guard anti-ban sesi tujuan tetap berlaku.
+  app.post('/api/v1/sessions/:id/queue/move', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const user = req.apiKeyUser!;
+    const tolak = tolakSesi(user, id);
+    if (tolak) return reply.code(tolak.code).send(tolak.body);
+    const parsed = parseBody(pindahAntreanSchema, req.body);
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    const { targetSessionId, batchId } = parsed.data;
+    if (targetSessionId === id) {
+      return reply.code(400).send({ error: 'Sesi tujuan sama dengan sesi asal.' });
+    }
+    if (targetSessionId !== 'auto') {
+      const tolakTujuan = tolakSesi(user, targetSessionId);
+      if (tolakTujuan) return reply.code(tolakTujuan.code).send(tolakTujuan.body);
+    }
+    if (batchId) {
+      const tolakB = tolakBatch(user, batchId);
+      if (tolakB) return reply.code(tolakB.code).send(tolakB.body);
+    }
+    try {
+      const hasil = await manager.pindahkanAntrean(id, {
+        tujuan: targetSessionId,
+        sebab: 'manual',
+        userId: user.id,
+        role: user.role,
+        batchId: batchId ?? undefined,
+      });
+      return reply.send({ success: true, ...hasil, status: manager.getQueueStatus(id) });
+    } catch (err: any) {
+      return reply.code(409).send({ error: err?.message || 'Gagal memindahkan antrean' });
+    }
+  });
+
   // ============ Batch Queue Controls (Jeda, Lanjut, dan Batalkan Per Kampanye/Batch) ============
 
 
@@ -515,7 +551,14 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
     if (tolak) return reply.code(tolak.code).send(tolak.body);
     const ringkasan = ringkasanBatch(batchId, user.role === 'admin' ? undefined : user.id);
     const jeda = manager.isBatchPaused(batchId);
-    return reply.send({ ...ringkasan, isPaused: jeda.isPaused, pauseReason: jeda.reason ?? null });
+    // Blast Auto-Rotate tersebar di beberapa sesi: daftar sesi putus yang
+    // masih memegang pesan blast ini, untuk banner di dashboard.
+    return reply.send({
+      ...ringkasan,
+      isPaused: jeda.isPaused,
+      pauseReason: jeda.reason ?? null,
+      sesiTertahan: manager.sesiTertahanUntukBatch(batchId),
+    });
   });
 
   app.post('/api/v1/batches/:batchId/pause', { preHandler: requireAuth }, async (req, reply) => {

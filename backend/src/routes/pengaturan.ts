@@ -231,6 +231,8 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
         rotateOn463: all['autorotate_rotate_on_463'] !== 'false',
         stickySession: all['autorotate_sticky_session'] !== 'false',
         poolSessions,
+        // Default mati: hanya 'true' eksplisit yang menyalakan.
+        pindahSaatPutus: all['autorotate_pindah_saat_putus'] === 'true',
       },
     };
   });
@@ -245,6 +247,7 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
       rotateOn463?: boolean;
       stickySession?: boolean;
       poolSessions?: string[];
+      pindahSaatPutus?: boolean;
     };
 
     const updates: Record<string, string> = {};
@@ -255,6 +258,7 @@ export function daftarkanRutePengaturan(app: FastifyInstance): void {
     if (body.rotateOn463 !== undefined) updates['autorotate_rotate_on_463'] = body.rotateOn463 ? 'true' : 'false';
     if (body.stickySession !== undefined) updates['autorotate_sticky_session'] = body.stickySession ? 'true' : 'false';
     if (body.poolSessions !== undefined) updates['autorotate_pool_sessions'] = JSON.stringify(body.poolSessions);
+    if (body.pindahSaatPutus !== undefined) updates['autorotate_pindah_saat_putus'] = body.pindahSaatPutus ? 'true' : 'false';
 
     if (user) {
       setUserSettings(user.id, updates);

@@ -12,13 +12,13 @@ export function validatePhoneFormat(phone: string): { valid: boolean; normalized
 }
 
 import { config } from './config.js';
-import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai, getBypassKontakBaru, simpanBypassKontakBaru, type BypassKontakBaru, terakhirTerkirimKe, hitungPenerimaBerriwayat, HARI_RIWAYAT_KIRIM } from './db.js';
+import { upsertSession, insertMessage, updateMessageStatus, getMessageById, listSessions as dbListSessions, getAntiBanState, saveAntiBanState, getSessionAntiBanSettings, saveSessionAntiBanSettings, getSetting, getUserSetting, getLastSessionForRecipient, resetStuckMessages, getPendingMessages, updateSessionProfile, loadQueuePauseState, saveQueuePauseState, type PersistedPauseEntry, listLidMappings, upsertLidMappings, pruneLidMappings, setSessionHealth, countMessagesByStatus, kembalikanKeAntrean, pindahkanPesanKeSesi, getUserById, listNomorPernahMenghubungi, getCekNomor, simpanCekNomor, isOptedOut, getJamKirimSetelan, simpanJamKirimSetelan, type SetelanJamKirim, getKontakDitandai, simpanKontakDitandai, getBypassKontakBaru, simpanBypassKontakBaru, type BypassKontakBaru, terakhirTerkirimKe, hitungPenerimaBerriwayat, HARI_RIWAYAT_KIRIM } from './db.js';
 import { RateLimiter, WarmUp, TimelockGuard, PresenceChoreographer, bagiAnggaranJeda, ReconnectThrottle, BanRecoveryOrchestrator, ReplyRatioGuard, ContactGraphWarmer, KontakBaruGuard, DEFAULT_ANTIBAN_CONFIG, DEFAULT_CONTACT_GRAPH_CONFIG, DEFAULT_KONTAK_BARU_CONFIG, ANTIBAN_PRESETS, msSampaiJamKirim, KALI_DITANDAI, type AntiBanPreset, type AntiBanState, type ModeKontakDitandai, type SumberDikenal } from './antiban.js';
 import { ZONA_JAM_KIRIM } from './antiban/03-util.js';
 import { LidResolver, type LidMode } from './lid-resolver.js';
 import { HealthMonitor } from './health.js';
 import { recordGuardDecision, evaluateGuard, hashRecipient, getSessionAntiBanPreset } from './antiban-decision-log.js';
-import type { OutboundMessage, SessionInfo, QueueSessionStatus } from './types.js';
+import type { OutboundMessage, SessionInfo, QueueSessionStatus, KoneksiAntrean, HasilPindahAntrean } from './types.js';
 import type { WhatsAppEngine } from './engine/WhatsAppEngine.js';
 import { DeliveryMetrics, type SessionMetricsReport } from './metrics.js';
 
@@ -38,6 +38,48 @@ const STATUS_DAPAT_DIBATALKAN_SAAT_JALAN = new Set([...STATUS_MENUNGGU, 'pacing'
  */
 /** Lama maksimum bypass darurat kuota kontak baru. */
 export const MAKS_JAM_BYPASS_KONTAK_BARU = 24;
+
+/** Pesan yang dikembalikan ke antrean karena sesi putus lebih dari ini dianggap gagal. */
+export const MAKS_KEMBALI_KARENA_PUTUS = 3;
+/** Antrean yang tertahan sesi putus selama ini memicu notifikasi `queue.stalled`. */
+export const BATAS_TERTAHAN_PUTUS_MS = 30 * 60_000;
+
+/**
+ * Error engine yang PASTI terjadi sebelum pesan dikirim ke jaringan: aman
+ * dikembalikan ke antrean dan dikirim lagi setelah sesi tersambung.
+ */
+const ERR_BELUM_TERKIRIM = /belum connect|tidak aktif|belum tersambung/i;
+/**
+ * Error saat koneksi putus DI TENGAH pengiriman: pesan mungkin sudah sampai.
+ * Tidak dikirim ulang otomatis supaya penerima tidak mendapat pesan dobel.
+ */
+const ERR_STATUS_TIDAK_PASTI = /connection (closed|terminated|lost)|timed out|stream errored|socket hang up|ECONNRESET|EPIPE/i;
+
+/** Info antrean tertahan untuk notifikasi (webhook `queue.stalled` + email). */
+export interface InfoAntreanTertahan {
+  sessionId: string;
+  koneksi: KoneksiAntrean;
+  menunggu: number;
+  menungguPrioritas: number;
+  batchIds: string[];
+}
+
+/** Opsi `pindahkanAntrean`. */
+export interface OpsiPindahAntrean {
+  /** ID sesi tujuan, atau `'auto'` = dipilih per pesan lewat aturan Auto-Rotate (pool, sticky, strategi). */
+  tujuan: string;
+  sebab: 'auto' | 'manual';
+  /** Pemanggil (untuk Auto-Rotate: pool & sesi yang boleh dipakai). Default: pemilik pesan. */
+  userId?: string;
+  role?: string;
+  /** Hanya pesan dari blast ini. */
+  batchId?: string;
+  /** Hanya satu pesan (dipakai `pindahTertunda`). */
+  hanyaId?: string;
+}
+
+/** Jeda antar percobaan pindah otomatis bila tidak ada sesi tujuan yang sehat. */
+const JEDA_ULANG_PINDAH_OTOMATIS_MS = 5 * 60_000;
 
 function prioritasEfektif(m: { priority?: string; batchId?: string }): 'high' | 'normal' {
   return m.priority === 'high' && !m.batchId ? 'high' : 'normal';
@@ -100,6 +142,33 @@ export class SessionManager {
    * karena loop bisa menimpanya menjadi `pacing` sesudah pembatalan.
    */
   private dibatalkanSaatJalan = new Map<string, string>();
+  /**
+   * Catatan putus per sesi, dari awal putus sampai tersambung lagi. Dipakai
+   * status antrean (banner "tertahan karena sesi terputus") dan notifikasi.
+   */
+  private koneksiPutus = new Map<string, KoneksiAntrean & { sudahDiberitahu: boolean }>();
+  /** Timer "lanjutkan antrean setelah koneksi stabil" per sesi. */
+  private timerLanjutReconnect = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Berapa kali pesan dikembalikan ke antrean karena sesi putus (id pesan -> jumlah). */
+  private kembaliKarenaPutus = new Map<string, number>();
+  private timerPenjagaAntrean: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Jeda setelah tersambung sebelum antrean dilanjutkan. Koneksi WhatsApp
+   * sering membuka lalu menutup lagi dalam hitungan detik; menunggu sebentar
+   * mencegah pesan diambil lalu dikembalikan berulang kali.
+   */
+  jedaStabilReconnectMs = 15_000;
+  /** Dipanggil sekali per kejadian saat antrean tertahan sesi putus (lihat konteks.ts). */
+  onAntreanTertahan: ((info: InfoAntreanTertahan) => void) | null = null;
+  /** Dipanggil tiap kali antrean dipindah ke sesi lain (webhook `queue.moved`). */
+  onAntreanDipindah: ((hasil: HasilPindahAntrean) => void) | null = null;
+  /**
+   * Pesan yang sedang dikerjakan loop saat antreannya dipindah: ikut dipindah
+   * begitu loop mengembalikannya ke antrean karena sesi putus.
+   */
+  private pindahTertunda = new Map<string, OpsiPindahAntrean>();
+  /** Setelah percobaan pindah otomatis gagal (tidak ada sesi sehat), coba lagi setelah waktu ini. */
+  private pindahOtomatisDitundaSampai = new Map<string, number>();
   private antiban = new Map<string, {
     rateLimiter: RateLimiter;
     warmup: WarmUp;
@@ -935,6 +1004,17 @@ export class SessionManager {
     } catch (e) {
       console.warn(`[session:${sessionId}] Gagal agregasi status pesan:`, e);
     }
+    const koneksi = this.koneksiUntukStatus(sessionId);
+    // Hanya dihitung saat sesi putus: membaca setelan pemilik lewat daftar
+    // sesi DB tidak murah, dan status ini dipanggil untuk tiap sesi.
+    let pindahOtomatis: QueueSessionStatus['pindahOtomatis'] = { aktif: false, pada: null };
+    if (koneksi) {
+      const aktif = this.switchPindahOtomatis(sessionId);
+      pindahOtomatis = {
+        aktif,
+        pada: aktif ? (koneksi.butuhTindakan ? Date.now() : koneksi.sejak + BATAS_TERTAHAN_PUTUS_MS) : null,
+      };
+    }
     return {
       sessionId,
       isPaused: Boolean(pauseInfo?.isPaused),
@@ -948,6 +1028,10 @@ export class SessionManager {
       autoResumeInMs: this.autoResumeWaitMs.get(sessionId) ?? null,
       byStatus,
       totalMessages,
+      koneksi,
+      tertahanKoneksi: Boolean(koneksi) && pendingCount + priorityPendingCount > 0,
+      pindahOtomatis,
+      bisaDipindah: pendingCount,
     };
   }
 
@@ -1063,6 +1147,12 @@ export class SessionManager {
     const ab = this.getAntiBan(sessionId);
     ab.reconnect.onDisconnect();
     this.persistAntiBan(sessionId);
+    // Koneksi yang baru terbuka lalu putus lagi: batalkan rencana lanjut antrean.
+    const lanjut = this.timerLanjutReconnect.get(sessionId);
+    if (lanjut) {
+      clearTimeout(lanjut);
+      this.timerLanjutReconnect.delete(sessionId);
+    }
     // Catat ke health monitor. `reason` diisi kode status HTTP dari socket
     // (401 loggedOut / 403 forbidden / kode lain) kalau engine mengirimkannya.
     this.getHealth(sessionId).recordDisconnect(reason ?? 'unknown');
@@ -1074,6 +1164,386 @@ export class SessionManager {
     const ab = this.getAntiBan(sessionId);
     ab.reconnect.onReconnect();
     this.persistAntiBan(sessionId);
+    this.koneksiPutus.delete(sessionId);
+    this.jadwalkanLanjutSetelahTersambung(sessionId);
+  }
+
+  /**
+   * Lanjutkan antrean setelah koneksi stabil.
+   *
+   * `processQueue` berhenti saat sesi putus dan dulu tidak ada yang
+   * memulainya lagi saat tersambung: antrean diam sampai ada pesan baru
+   * masuk ke sesi itu atau operator menekan Lanjutkan. Throttle reconnect
+   * (kecepatan diturunkan sementara) tetap berlaku, jadi tidak ada lonjakan.
+   */
+  private jadwalkanLanjutSetelahTersambung(sessionId: string): void {
+    const lama = this.timerLanjutReconnect.get(sessionId);
+    if (lama) clearTimeout(lama);
+    const timer = setTimeout(() => {
+      this.timerLanjutReconnect.delete(sessionId);
+      if (this.jumlahMenunggu(sessionId) === 0) return;
+      console.log(`[session:${sessionId}] 🔌 Tersambung lagi — antrean dilanjutkan.`);
+      void this.processQueue(sessionId);
+    }, this.jedaStabilReconnectMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.timerLanjutReconnect.set(sessionId, timer);
+  }
+
+  /**
+   * Catat perubahan status koneksi dari engine (termasuk logout, yang tidak
+   * melewati onDisconnect). Dipanggil dari konteks.ts sebelum event webhook
+   * `session.status` disaring.
+   */
+  catatStatusKoneksi(sessionId: string, status: string, alasan?: string | null): void {
+    if (status === 'connected') {
+      this.koneksiPutus.delete(sessionId);
+      return;
+    }
+    const lanjut = this.timerLanjutReconnect.get(sessionId);
+    if (lanjut) {
+      clearTimeout(lanjut);
+      this.timerLanjutReconnect.delete(sessionId);
+    }
+    // Event 'disconnected' dari engine dikirim untuk SETIAP penutupan, juga
+    // yang langsung di-reconnect. Status sebenarnya (menyambung ulang atau
+    // berhenti) dikoreksi penjaga antrean dari engine.
+    const s: KoneksiAntrean['status'] = status === 'logged_out' ? 'logged_out' : 'connecting';
+    const ada = this.koneksiPutus.get(sessionId);
+    if (ada) {
+      ada.status = ada.status === 'logged_out' ? 'logged_out' : s;
+      ada.butuhTindakan = ada.status !== 'connecting';
+      ada.alasan = alasan ?? ada.alasan;
+      return;
+    }
+    this.koneksiPutus.set(sessionId, {
+      status: s,
+      sejak: Date.now(),
+      alasan: alasan ?? null,
+      butuhTindakan: s !== 'connecting',
+      sudahDiberitahu: false,
+    });
+  }
+
+  /** Jumlah pesan menunggu di antrean sesi (normal + prioritas). */
+  private jumlahMenunggu(sessionId: string): number {
+    return (this.normalQueues.get(sessionId)?.length ?? 0) + (this.priorityQueues.get(sessionId)?.length ?? 0);
+  }
+
+  /**
+   * Ada pesan yang bisa diproses sekarang, dengan memperhitungkan jeda sesi
+   * dan jeda batch. Dipakai penjaga antrean supaya antrean yang memang
+   * sengaja dijeda tidak dibangunkan tiap menit.
+   */
+  private adaPesanBisaJalan(sessionId: string): boolean {
+    const jeda = this.pausedSessions.get(sessionId);
+    const prioritas = this.priorityQueues.get(sessionId) ?? [];
+    const normal = this.normalQueues.get(sessionId) ?? [];
+    if (prioritas.some((m) => this.dipaksaJalan.has(m.id)) || normal.some((m) => this.dipaksaJalan.has(m.id))) return true;
+    if (!(jeda?.isPaused && jeda.semua) && prioritas.some((m) => !this.isBatchDijeda(m.batchId))) return true;
+    if (jeda?.isPaused && !jeda.hanyaBatch) return false;
+    return normal.some((m) => !this.isBatchDijeda(m.batchId) && !(jeda?.isPaused && jeda.hanyaBatch && m.batchId));
+  }
+
+  /**
+   * Penjaga antrean: jaring pengaman berkala (tiap 60 detik).
+   *
+   * - Sesi tersambung yang antreannya berisi tetapi tidak sedang diproses
+   *   (pemicu lanjut terlewat, mis. reconnect saat restart) dijalankan lagi.
+   * - Sesi putus: status sebenarnya dari engine dicatat (menyambung ulang
+   *   atau berhenti), dan antrean yang tertahan terlalu lama diberitahukan
+   *   sekali per kejadian.
+   */
+  async jalankanPenjagaAntrean(now = Date.now()): Promise<void> {
+    const sesi = new Set<string>([...this.normalQueues.keys(), ...this.priorityQueues.keys()]);
+    for (const sid of sesi) {
+      if (this.jumlahMenunggu(sid) === 0) continue;
+      let status: string;
+      try {
+        status = (await this.engine.getSessionInfo(sid))?.status ?? 'disconnected';
+      } catch {
+        continue;
+      }
+      if (status === 'connected') {
+        this.koneksiPutus.delete(sid);
+        if (this.processing.has(sid) || this.timerLanjutReconnect.has(sid)) continue;
+        if (this.adaPesanBisaJalan(sid)) {
+          console.log(`[session:${sid}] 🩺 Penjaga antrean: ${this.jumlahMenunggu(sid)} pesan menunggu di sesi tersambung — antrean dijalankan.`);
+          void this.processQueue(sid);
+        }
+        continue;
+      }
+      let catatan = this.koneksiPutus.get(sid);
+      if (!catatan) {
+        // Putus tanpa event (mis. masih menyambung sejak restart).
+        catatan = { status: 'connecting', sejak: now, alasan: null, butuhTindakan: false, sudahDiberitahu: false };
+        this.koneksiPutus.set(sid, catatan);
+      }
+      if (status === 'disconnected' && catatan.status === 'connecting') {
+        // Engine berhenti menyambung ulang (405 beruntun, QR tidak dipindai, dll.).
+        catatan.status = 'disconnected';
+        catatan.butuhTindakan = true;
+      }
+      const lamaPutus = now - catatan.sejak;
+      if (!catatan.sudahDiberitahu && (catatan.butuhTindakan || lamaPutus >= BATAS_TERTAHAN_PUTUS_MS)) {
+        catatan.sudahDiberitahu = true;
+        const menungguPrioritas = this.priorityQueues.get(sid)?.length ?? 0;
+        const batchIds = Array.from(new Set(
+          [...(this.normalQueues.get(sid) ?? []), ...(this.priorityQueues.get(sid) ?? [])]
+            .map((m) => m.batchId)
+            .filter((b): b is string => Boolean(b)),
+        ));
+        const { sudahDiberitahu: _abaikan, ...koneksi } = catatan;
+        console.warn(`[session:${sid}] ⚠️ Antrean tertahan: sesi ${catatan.status} sejak ${new Date(catatan.sejak).toISOString()}, ${this.jumlahMenunggu(sid)} pesan menunggu.`);
+        try {
+          this.onAntreanTertahan?.({
+            sessionId: sid,
+            koneksi,
+            menunggu: this.jumlahMenunggu(sid),
+            menungguPrioritas,
+            batchIds,
+          });
+        } catch (err) {
+          console.warn(`[session:${sid}] Gagal mengirim notifikasi antrean tertahan:`, err);
+        }
+      }
+
+      // Pindah otomatis (switch per user, default mati): langsung bila sesi
+      // butuh tindakan (logout / reconnect dihentikan), selain itu setelah
+      // putus 30 menit. Sesi yang sengaja dijeda operator tidak disentuh.
+      const jedaSesi = this.pausedSessions.get(sid);
+      const waktunyaPindah = catatan.butuhTindakan || lamaPutus >= BATAS_TERTAHAN_PUTUS_MS;
+      const ditunda = (this.pindahOtomatisDitundaSampai.get(sid) ?? 0) > now;
+      if (waktunyaPindah && !ditunda && !(jedaSesi?.isPaused && !jedaSesi.hanyaBatch)
+        && (this.normalQueues.get(sid) ?? []).some((m) => this.bolehPindahOtomatis(m))) {
+        try {
+          const hasil = await this.pindahkanAntrean(sid, { tujuan: 'auto', sebab: 'auto' });
+          if (hasil.dipindah === 0 && hasil.tetap > 0) {
+            this.pindahOtomatisDitundaSampai.set(sid, now + JEDA_ULANG_PINDAH_OTOMATIS_MS);
+          } else {
+            this.pindahOtomatisDitundaSampai.delete(sid);
+          }
+        } catch (err) {
+          console.warn(`[session:${sid}] Pindah otomatis gagal:`, err);
+          this.pindahOtomatisDitundaSampai.set(sid, now + JEDA_ULANG_PINDAH_OTOMATIS_MS);
+        }
+      }
+    }
+  }
+
+  /** Mulai penjaga antrean berkala. Dipanggil sekali dari server.ts. */
+  mulaiPenjagaAntrean(intervalMs = 60_000): void {
+    if (this.timerPenjagaAntrean) return;
+    this.timerPenjagaAntrean = setInterval(() => void this.jalankanPenjagaAntrean(), intervalMs);
+    if (typeof this.timerPenjagaAntrean.unref === 'function') this.timerPenjagaAntrean.unref();
+  }
+
+  /** Catatan koneksi untuk status antrean (tanpa penanda internal). */
+  private koneksiUntukStatus(sessionId: string): KoneksiAntrean | null {
+    const c = this.koneksiPutus.get(sessionId);
+    if (!c) return null;
+    const { sudahDiberitahu: _abaikan, ...koneksi } = c;
+    return koneksi;
+  }
+
+  /**
+   * Kembalikan pesan ke depan antrean karena sesi putus sebelum pesan
+   * terkirim. Tidak dihitung sebagai kegagalan kirim (health monitor), karena
+   * nomornya tidak bermasalah. Setelah MAKS_KEMBALI_KARENA_PUTUS kali, pesan
+   * ditandai gagal supaya tidak berputar selamanya.
+   *
+   * @returns true = dikembalikan ke antrean, false = ditandai gagal.
+   */
+  private kembalikanKarenaPutus(sessionId: string, msg: OutboundMessage, prioritas: boolean, sebab: string): boolean {
+    const n = (this.kembaliKarenaPutus.get(msg.id) ?? 0) + 1;
+    if (n > MAKS_KEMBALI_KARENA_PUTUS) {
+      this.kembaliKarenaPutus.delete(msg.id);
+      const alasan = `Sesi terputus ${MAKS_KEMBALI_KARENA_PUTUS}x tepat sebelum pesan ini dikirim (${sebab}). Pesan belum terkirim; kirim ulang setelah sesi stabil.`;
+      updateMessageStatus(msg.id, 'failed', alasan);
+      msg.status = 'failed';
+      console.warn(`[session:${sessionId}] Pesan ${msg.id} gagal: ${alasan}`);
+      return false;
+    }
+    this.kembaliKarenaPutus.set(msg.id, n);
+    kembalikanKeAntrean(msg.id);
+    msg.status = 'queued';
+    if (prioritas) {
+      if (!this.priorityQueues.has(sessionId)) this.priorityQueues.set(sessionId, []);
+      this.priorityQueues.get(sessionId)!.unshift(msg);
+    } else {
+      this.holdMessageAtFront(sessionId, msg);
+    }
+    console.warn(`[session:${sessionId}] 🔌 ${sebab} — pesan ${msg.id} dikembalikan ke antrean (${n}/${MAKS_KEMBALI_KARENA_PUTUS}), dikirim setelah tersambung.`);
+    const tertunda = this.pindahTertunda.get(msg.id);
+    if (tertunda && !prioritas) {
+      this.pindahTertunda.delete(msg.id);
+      void this.pindahkanAntrean(sessionId, { ...tertunda, hanyaId: msg.id }).catch((err) =>
+        console.warn(`[session:${sessionId}] Gagal memindahkan pesan ${msg.id} yang tertunda:`, err),
+      );
+    }
+    return true;
+  }
+
+  /**
+   * Pesan ini boleh dipindah OTOMATIS saat sesinya putus lama. Syaratnya:
+   * pemilik menyalakan switch `autorotate_pindah_saat_putus` (default mati),
+   * dan pesan dikirim lewat Auto-Rotate — atau ke sesi tertentu dengan
+   * Auto-Rotate aktif + "Socket Disconnected" nyala, aturan yang sama dengan
+   * rotasi saat pesan masuk (`resolveSession`). Pesan lama tanpa catatan
+   * `sesiDiminta` tidak pernah dipindah otomatis.
+   */
+  private bolehPindahOtomatis(msg: OutboundMessage): boolean {
+    if (!msg.userId || !msg.sesiDiminta) return false;
+    const cfg = (k: string) => getUserSetting(msg.userId!, k);
+    if (cfg('autorotate_pindah_saat_putus') !== 'true') return false;
+    if (msg.sesiDiminta === 'auto') return true;
+    return cfg('autorotate_enabled') === 'true' && cfg('autorotate_rotate_on_disconnect') !== 'false';
+  }
+
+  /** Switch pindah otomatis milik pemilik sesi (untuk status antrean). */
+  private switchPindahOtomatis(sessionId: string): boolean {
+    try {
+      const pemilik = dbListSessions().find((x) => x.id === sessionId)?.userId;
+      return Boolean(pemilik && getUserSetting(pemilik, 'autorotate_pindah_saat_putus') === 'true');
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Pindahkan pesan blast yang menunggu di `asal` ke sesi lain.
+   *
+   * - Hanya antrean normal. Antrean prioritas (balasan chatbot/operator) tetap
+   *   di nomor asal karena percakapan harus berlanjut dari nomor yang sama.
+   * - `tujuan: 'auto'` memilih sesi per pesan lewat `resolveSession` (pool,
+   *   sticky session, kesehatan warm-up/timelock 463, strategi rotasi), dengan
+   *   sesi asal dikecualikan. Tidak ada sesi sehat = pesan tetap menunggu.
+   * - Sebab `auto` (penjaga antrean) hanya memindah pesan yang lolos
+   *   `bolehPindahOtomatis` dan bukan dari blast yang dijeda. Sebab `manual`
+   *   adalah keputusan operator, jadi semua pesan blast boleh ikut.
+   * - Pesan yang sedang dikerjakan loop tidak ada di array antrean; ia dicatat
+   *   di `pindahTertunda` dan ikut dipindah saat dikembalikan ke antrean.
+   * - Guard anti-ban sesi tujuan tetap berlaku saat pesan dikirim.
+   */
+  async pindahkanAntrean(asal: string, opsi: OpsiPindahAntrean): Promise<HasilPindahAntrean> {
+    if (opsi.tujuan === asal) throw new Error('Sesi tujuan sama dengan sesi asal.');
+    if (opsi.tujuan !== 'auto') {
+      const info = await this.engine.getSessionInfo(opsi.tujuan).catch(() => null);
+      if (info?.status !== 'connected') throw new Error(`Sesi tujuan ${opsi.tujuan} sedang tidak tersambung.`);
+    }
+
+    const hasil: HasilPindahAntrean = {
+      dari: asal,
+      sebab: opsi.sebab,
+      perTujuan: {},
+      dipindah: 0,
+      tetap: 0,
+      tetapPrioritas: opsi.hanyaId ? 0 : (this.priorityQueues.get(asal)?.length ?? 0),
+      batchIds: [],
+      catatan: null,
+    };
+    const catatan = new Set<string>();
+    const batchIds = new Set<string>();
+    const peranPemilik = new Map<string, string | undefined>();
+    let gagalBeruntun = 0;
+
+    const kandidat = [...(this.normalQueues.get(asal) ?? [])].filter(
+      (m) => (!opsi.hanyaId || m.id === opsi.hanyaId) && (!opsi.batchId || m.batchId === opsi.batchId),
+    );
+    for (const msg of kandidat) {
+      if (opsi.sebab === 'auto') {
+        if (this.isBatchDijeda(msg.batchId)) {
+          hasil.tetap++;
+          catatan.add('blast sedang dijeda');
+          continue;
+        }
+        if (!this.bolehPindahOtomatis(msg)) {
+          hasil.tetap++;
+          catatan.add('dikirim ke sesi pilihan (bukan Auto-Rotate)');
+          continue;
+        }
+      }
+
+      let tujuan = opsi.tujuan;
+      if (tujuan === 'auto') {
+        // Berhenti setelah 3 kegagalan berturut-turut: tanpa sesi sehat,
+        // pesan berikutnya hampir pasti gagal juga, dan tiap percobaan
+        // mencatat satu baris decision log.
+        if (gagalBeruntun >= 3) {
+          hasil.tetap++;
+          continue;
+        }
+        const userId = opsi.userId ?? msg.userId;
+        if (userId && !peranPemilik.has(userId)) peranPemilik.set(userId, getUserById(userId)?.role);
+        const role = opsi.role ?? (userId ? peranPemilik.get(userId) : undefined);
+        const r = await this.resolveSession('auto', msg.to, userId, role, { kecualikan: [asal], tanpaCadangan: true });
+        if (!r.sessionId) {
+          gagalBeruntun++;
+          hasil.tetap++;
+          catatan.add(r.reason || 'tidak ada sesi lain yang sehat');
+          continue;
+        }
+        gagalBeruntun = 0;
+        tujuan = r.sessionId;
+      }
+
+      // Antrean bisa berubah selama `await` di atas (dibatalkan, diambil loop).
+      const antreanAsal = this.normalQueues.get(asal) ?? [];
+      const idx = antreanAsal.findIndex((m) => m.id === msg.id);
+      if (idx < 0) continue;
+      const waktu = Date.now();
+      if (!pindahkanPesanKeSesi(msg.id, tujuan, { dari: asal, waktu, sebab: opsi.sebab })) {
+        hasil.tetap++;
+        continue;
+      }
+      antreanAsal.splice(idx, 1);
+      msg.sessionId = tujuan;
+      msg.riwayatPindah = [...(msg.riwayatPindah ?? []), { dari: asal, ke: tujuan, waktu, sebab: opsi.sebab }];
+      this.kembaliKarenaPutus.delete(msg.id);
+      if (!this.normalQueues.has(tujuan)) this.normalQueues.set(tujuan, []);
+      this.normalQueues.get(tujuan)!.push(msg);
+      hasil.perTujuan[tujuan] = (hasil.perTujuan[tujuan] ?? 0) + 1;
+      hasil.dipindah++;
+      if (msg.batchId) batchIds.add(msg.batchId);
+    }
+
+    // Pesan yang sedang dikerjakan loop asal: pindahkan saat ia kembali ke antrean.
+    const jalan = this.sedangDiproses.get(asal);
+    if (!opsi.hanyaId && jalan && !jalan.prioritas) {
+      const m = getMessageById(jalan.id);
+      const cocokBatch = !opsi.batchId || m?.batchId === opsi.batchId;
+      if (m && cocokBatch && (opsi.sebab === 'manual' || this.bolehPindahOtomatis(m))) {
+        this.pindahTertunda.set(jalan.id, { tujuan: opsi.tujuan, sebab: opsi.sebab, userId: opsi.userId, role: opsi.role });
+      }
+    }
+
+    hasil.batchIds = Array.from(batchIds);
+    if (hasil.tetap > 0) hasil.catatan = Array.from(catatan).join('; ') || null;
+    if (hasil.dipindah > 0) {
+      console.warn(`[session:${asal}] 🔀 ${hasil.dipindah} pesan dipindah (${opsi.sebab}) ke ${Object.entries(hasil.perTujuan).map(([k, v]) => `${k}×${v}`).join(', ')}${hasil.tetap ? `; ${hasil.tetap} tetap (${hasil.catatan})` : ''}.`);
+      for (const sid of Object.keys(hasil.perTujuan)) void this.processQueue(sid);
+      try {
+        this.onAntreanDipindah?.(hasil);
+      } catch (err) {
+        console.warn(`[session:${asal}] Gagal mengirim notifikasi antrean dipindah:`, err);
+      }
+    }
+    return hasil;
+  }
+
+  /**
+   * Sesi tertahan putus yang memegang pesan dari satu blast. Dipakai ringkasan
+   * blast: blast Auto-Rotate tersebar di beberapa sesi, sehingga status
+   * antrean satu sesi saja tidak cukup untuk menunjukkan sesi mana yang putus.
+   */
+  sesiTertahanUntukBatch(batchId: string): Array<{ sessionId: string; koneksi: KoneksiAntrean; menunggu: number }> {
+    const hasil: Array<{ sessionId: string; koneksi: KoneksiAntrean; menunggu: number }> = [];
+    for (const [sid, antrean] of this.normalQueues) {
+      const koneksi = this.koneksiUntukStatus(sid);
+      if (!koneksi) continue;
+      const menunggu = antrean.filter((m) => m.batchId === batchId).length;
+      if (menunggu > 0) hasil.push({ sessionId: sid, koneksi, menunggu });
+    }
+    return hasil;
   }
 
   /**
@@ -1164,7 +1634,13 @@ export class SessionManager {
     requestedId: string,
     recipient: string,
     userId?: string,
-    userRole?: string
+    userRole?: string,
+    /**
+     * Dipakai pemindahan antrean: `kecualikan` = sesi asal yang putus;
+     * `tanpaCadangan` = kembalikan sessionId kosong bila tidak ada sesi sehat
+     * (bukan jatuh ke sesi pertama yang mungkin juga putus).
+     */
+    opsi?: { kecualikan?: string[]; tanpaCadangan?: boolean },
   ): Promise<{ sessionId: string; rotated: boolean; reason?: string }> {
     // Baca setting terisolasi per user (fallback ke global)
     const readCfg = (k: string) => (userId ? getUserSetting(userId, k) : getSetting(k));
@@ -1273,6 +1749,9 @@ export class SessionManager {
     if (requestedId !== 'auto') {
       candidateIds = candidateIds.filter((id) => id !== requestedId);
     }
+    if (opsi?.kecualikan?.length) {
+      candidateIds = candidateIds.filter((id) => !opsi.kecualikan!.includes(id));
+    }
 
     // 4. Cek Sticky Session jika diaktifkan
     if (stickySession && recipient) {
@@ -1332,6 +1811,9 @@ export class SessionManager {
         // Audit tidak boleh menggagalkan pemilihan sesi.
       }
 
+      if (opsi?.tanpaCadangan) {
+        return { sessionId: '', rotated: false, reason: 'Tidak ada sesi lain yang sehat di pool' };
+      }
       if (requestedId === 'auto') {
         const fallbackId = accessibleSessions.find((s) => s.status === 'connected')?.id || accessibleSessions[0]?.id;
         if (!fallbackId) {
@@ -1857,6 +2339,7 @@ export class SessionManager {
       }
       this.dipaksaJalan.delete(jalan.id);
       this.dibatalkanSaatJalan.delete(jalan.id);
+      this.pindahTertunda.delete(jalan.id);
       this.sedangDiproses.delete(sessionId);
     };
 
@@ -2438,6 +2921,18 @@ export class SessionManager {
           continue;
         }
 
+        // 6c. Koneksi bisa putus selama jeda (sampai 60 detik). Pesan yang
+        // belum dikirim dikembalikan ke antrean, bukan dicoba ke socket
+        // tertutup lalu dicatat gagal.
+        let tersambung = true;
+        try {
+          tersambung = (await this.engine.getSessionInfo(sessionId))?.status === 'connected';
+        } catch {}
+        if (!tersambung) {
+          if (this.kembalikanKarenaPutus(sessionId, msg, isHighPriority, 'Sesi terputus saat jeda sebelum kirim')) break;
+          continue;
+        }
+
         // 7. Kirim ke WhatsApp Socket
         updateMessageStatus(msg.id, 'sending');
         try {
@@ -2456,9 +2951,27 @@ export class SessionManager {
           // SETIAP delay pacing terkalikan 10x. Throttle hanya boleh dipicu oleh
           // socket reconnect sungguhan (server.ts -> engine.onReconnectCallback).
           this.persistAntiBan(sessionId);
+          this.kembaliKarenaPutus.delete(msg.id);
           console.log(`[session:${sessionId}] ✉️ [${isHighPriority ? 'PRIORITY-HIGH' : 'BLAST'}] Pesan ${msg.id} terkirim (messageId: ${messageId})`);
         } catch (err: any) {
           const errMsg = err?.message || String(err);
+          if (ERR_BELUM_TERKIRIM.test(errMsg)) {
+            // Engine menolak sebelum menyentuh jaringan: pesan pasti belum terkirim.
+            if (this.kembalikanKarenaPutus(sessionId, msg, isHighPriority, `Sesi tidak tersambung (${errMsg})`)) break;
+            continue;
+          }
+          if (ERR_STATUS_TIDAK_PASTI.test(errMsg)) {
+            // Koneksi putus di tengah pengiriman: bisa sudah sampai, bisa belum.
+            // Tidak dikirim ulang otomatis dan tidak dihitung health monitor.
+            this.kembaliKarenaPutus.delete(msg.id);
+            const alasan = `Status tidak pasti: koneksi putus saat mengirim (${errMsg}). Cek di WhatsApp sebelum kirim ulang.`;
+            updateMessageStatus(msg.id, 'failed', alasan);
+            msg.status = 'failed';
+            this.metrics.recordError(sessionId, errMsg);
+            console.error(`[session:${sessionId}] Kirim pesan ${msg.id}: ${alasan}`);
+            continue;
+          }
+          this.kembaliKarenaPutus.delete(msg.id);
           updateMessageStatus(msg.id, 'failed', errMsg);
           msg.status = 'failed';
           this.metrics.recordError(sessionId, errMsg);

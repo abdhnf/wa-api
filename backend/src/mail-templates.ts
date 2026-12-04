@@ -9,6 +9,7 @@
  * - email/reset-password.ts  email reset password
  * - email/registrasi.ts      email selamat datang akun baru
  * - email/uji.ts             email uji koneksi SMTP
+ * - email/antrean-tertahan.ts antrean tertahan karena sesi terputus
  */
 export {
   escapeHtml,
@@ -33,3 +34,8 @@ export {
   templateEmailUji,
   templateEmailUjiTeks,
 } from './email/uji.js';
+export type { DataEmailAntreanTertahan } from './email/antrean-tertahan.js';
+export {
+  templateAntreanTertahan,
+  templateAntreanTertahanTeks,
+} from './email/antrean-tertahan.js';

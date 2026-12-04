@@ -15,6 +15,9 @@ import { ambilBasisPanel } from './panel-url.js';
 import {
   templateRegistrasiBerhasil,
   templateRegistrasiBerhasilTeks,
+  templateAntreanTertahan,
+  templateAntreanTertahanTeks,
+  type DataEmailAntreanTertahan,
 } from './mail-templates.js';
 
 export interface HasilKirimNotifikasi {
@@ -75,6 +78,38 @@ export async function kirimEmailRegistrasi(params: {
     // hanya karena email gagal.
     const pesan = err instanceof Error ? err.message : String(err);
     console.warn(`[registrasi] email selamat datang error untuk ${params.email}: ${pesan}`);
+    return { terkirim: false, alasan: pesan };
+  }
+}
+
+/**
+ * Beri tahu pemilik sesi bahwa antreannya tertahan karena sesi terputus.
+ * Sama seperti email registrasi: galat ditelan dan hanya dicatat, karena
+ * notifikasi tidak boleh mengganggu jalur antrean.
+ */
+export async function kirimEmailAntreanTertahan(
+  params: { email: string } & Omit<DataEmailAntreanTertahan, 'tautanPanel'>,
+): Promise<HasilKirimNotifikasi> {
+  if (!konfigurasiLengkap()) {
+    return { terkirim: false, alasan: 'SMTP belum dikonfigurasi' };
+  }
+  const { email, ...data } = params;
+  const isi = { ...data, tautanPanel: ambilBasisPanel() };
+  try {
+    const hasil = await kirimEmail({
+      tujuan: email,
+      subjek: `${data.menunggu} pesan tertahan: sesi ${data.namaSesi} terputus`,
+      html: templateAntreanTertahan(isi),
+      teks: templateAntreanTertahanTeks(isi),
+    });
+    if (!hasil.ok) {
+      console.warn(`[antrean-tertahan] email gagal untuk sesi ${data.sessionId}: ${hasil.pesan}`);
+      return { terkirim: false, alasan: hasil.pesan };
+    }
+    return { terkirim: true };
+  } catch (err) {
+    const pesan = err instanceof Error ? err.message : String(err);
+    console.warn(`[antrean-tertahan] email error untuk sesi ${data.sessionId}: ${pesan}`);
     return { terkirim: false, alasan: pesan };
   }
 }

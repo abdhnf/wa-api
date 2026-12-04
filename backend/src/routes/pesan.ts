@@ -44,7 +44,7 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
     } catch (err: any) {
       return reply.code(400).send({ error: err.message || 'Gagal memproses sesi WhatsApp' });
     }
-    const msg = await manager.enqueue({ sessionId: resolved.sessionId, userId: user.id, mode: 'text', to: data.to, text: data.text, priority: data.priority, batchId: data.batchId });
+    const msg = await manager.enqueue({ sessionId: resolved.sessionId, sesiDiminta: data.sessionId, userId: user.id, mode: 'text', to: data.to, text: data.text, priority: data.priority, batchId: data.batchId });
     // Operator membalas manual -> bot berhenti untuk kontak ini selama 24 jam.
     // Tanpa ini, bot dan operator akan membalas hal yang sama bergantian.
     // Hanya untuk pesan non-batch: kampanye blast bukan percakapan.
@@ -74,7 +74,7 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
       return reply.code(400).send({ error: err.message || 'Gagal memproses sesi WhatsApp' });
     }
     const msg = await manager.enqueue({
-      sessionId: resolved.sessionId, userId: user.id, mode: 'media', to: data.to,
+      sessionId: resolved.sessionId, sesiDiminta: data.sessionId, userId: user.id, mode: 'media', to: data.to,
       mediaUrl: data.mediaUrl, mediaBase64: data.mediaBase64, mediaMimeType: data.mediaMimeType,
       mediaType: data.mediaType, fileName: data.fileName, caption: data.caption,
       priority: data.priority, batchId: data.batchId,
@@ -107,7 +107,7 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
       return reply.code(400).send({ error: err.message || 'Gagal memproses sesi WhatsApp' });
     }
     const msg = await manager.enqueue({
-      sessionId: resolved.sessionId, userId: user.id, mode: 'location', to: data.to,
+      sessionId: resolved.sessionId, sesiDiminta: data.sessionId, userId: user.id, mode: 'location', to: data.to,
       latitude: data.latitude, longitude: data.longitude,
       name: data.name, address: data.address,
       batchId: data.batchId,
@@ -165,6 +165,9 @@ export function daftarkanRutePesan(app: FastifyInstance): void {
         const resolved = await manager.resolveSession(data.sessionId, item.to, user.id, user.role);
         const msg = await manager.enqueue({
           sessionId: resolved.sessionId,
+          // Dicatat supaya pemindahan antrean saat sesi putus tahu pesan ini
+          // dikirim lewat Auto-Rotate ('auto') atau ke sesi pilihan.
+          sesiDiminta: data.sessionId,
           userId: user.id,
           mode: item.mode,
           to: item.to,

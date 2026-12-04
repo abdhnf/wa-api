@@ -5,12 +5,13 @@ import {
   Square,
   ShieldCheck, Settings2, ChevronLeft, ChevronRight,
   Info, Timer, Moon, XCircle,
-  UserPlus, Gauge, TrendingUp, MessageCircle, Lock, HeartPulse, Wifi, SunMoon, Eye,
+  UserPlus, Gauge, TrendingUp, MessageCircle, Lock, HeartPulse, Wifi, WifiOff, SunMoon, Eye,
+  QrCode, ArrowRightLeft,
 } from 'lucide-react';
 import { type Session, EMPTY_SESSIONS } from '../dummyData';
 import { QueueTable } from './QueueTable';
 import { adaYangBerjalan, type BarisAntrean } from '../lib/antrean';
-import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiSetJamKirimBypass, apiPatchAntiBanSettings, apiSetKontakBaruBypass } from '../api';
+import { apiGetSessions, apiGetSessionMessages, apiSendBulk, apiGetAntiBan, apiUpdateAntiBan, apiResetReplyRatioCooldown, apiRetryMessage, apiStartMessage, apiCancelMessage, apiGetQueueStatus, apiPauseQueue, apiResumeQueue, apiClearQueue, apiSetJamKirimBypass, apiPatchAntiBanSettings, apiSetKontakBaruBypass, apiReconnectSession, apiMoveQueue } from '../api';
 import { Toast } from './Toast';
 import { ConfirmDialog, Modal } from './ui/Modal';
 import { AutoRotateSettings } from './AutoRotateSettings';
@@ -191,6 +192,17 @@ function namaZona(zona?: string): string {
   if (zona === 'Asia/Jayapura') return 'WIT';
   return zona;
 }
+
+/** Catatan koneksi dari `GET /sessions/:id/queue/status` saat sesi tidak tersambung. */
+interface KoneksiAntrean {
+  status: 'connecting' | 'disconnected' | 'logged_out';
+  sejak: number;
+  alasan: string | null;
+  butuhTindakan: boolean;
+}
+
+/** Batas yang sama dengan backend (BATAS_TERTAHAN_PUTUS_MS): setelah ini pemilik sesi diberi tahu. */
+const MENIT_NOTIFIKASI_PUTUS = 30;
 
 /** Kunci localStorage pilihan sesi terakhir di Live Monitor. */
 const KUNCI_SESI = 'wa_monitor_session';
@@ -463,7 +475,11 @@ const StatCard: React.FC<{
   );
 };
 
-export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = false }) => {
+export const RealtimeMonitor: React.FC<{
+  isAdmin?: boolean;
+  /** Buka alur scan ulang QR sesi ini di halaman Sessions. */
+  onScanUlang?: (sessionId: string) => void;
+}> = ({ isAdmin = false, onScanUlang }) => {
   const [subTab, setSubTab] = useState<'monitor' | 'autorotate' | 'command_center'>('monitor');
   const [queue, setQueue] = useState<BarisAntrean[]>([]);
   /** serverNow - Date.now() dari respons daftar pesan, untuk hitung mundur jeda. */
@@ -490,7 +506,11 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   const [loading, setLoading] = useState(true);
   const [sendingBulk, setSendingBulk] = useState(false);
   const [antiBanData, setAntiBanData] = useState<any>(null);
-  const [queueStatus, setQueueStatus] = useState<{ isPaused: boolean; pauseReason?: string; pauseAll?: boolean; pendingCount: number; priorityPendingCount?: number; vipPendingCount?: number; autoResumeInMs?: number | null; byStatus?: Record<string, number>; totalMessages?: number; pauseBatchOnly?: boolean } | null>(null);
+  const [queueStatus, setQueueStatus] = useState<{ isPaused: boolean; pauseReason?: string; pauseAll?: boolean; pendingCount: number; priorityPendingCount?: number; vipPendingCount?: number; autoResumeInMs?: number | null; byStatus?: Record<string, number>; totalMessages?: number; pauseBatchOnly?: boolean; koneksi?: KoneksiAntrean | null; tertahanKoneksi?: boolean; pindahOtomatis?: { aktif: boolean; pada: number | null }; bisaDipindah?: number } | null>(null);
+  const [menyambungUlang, setMenyambungUlang] = useState(false);
+  /** Dialog "Pindahkan sekarang": null = tertutup; isi = sesi tujuan terpilih ('auto' = Auto-Rotate). */
+  const [pindahTujuan, setPindahTujuan] = useState<string | null>(null);
+  const [memindah, setMemindah] = useState(false);
   const [pausingQueue, setPausingQueue] = useState(false);
   /** Terjemahan alasan jeda + apakah operator perlu bertindak. */
   const pauseInfo = useMemo(() => classifyPauseReason(queueStatus?.pauseReason), [queueStatus?.pauseReason]);
@@ -502,6 +522,19 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(null), 3500);
   }, []);
+
+  const sambungkanUlang = async () => {
+    if (!selectedSessionId || menyambungUlang) return;
+    setMenyambungUlang(true);
+    try {
+      await apiReconnectSession(selectedSessionId);
+      showToast('Menyambung ulang sesi. Antrean lanjut sendiri setelah tersambung.', 'info');
+    } catch (e: any) {
+      showToast(e?.message || 'Gagal menyambung ulang sesi.', 'error');
+    } finally {
+      setMenyambungUlang(false);
+    }
+  };
 
   // State Preset & Konfigurasi Anti-Ban Dinamis
   const [activePreset, setActivePreset] = useState<string>('balanced');
@@ -598,6 +631,30 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
   }, [selectedSessionId, setSelectedSessionId]);
 
   // Fetch antrean pesan REAL dari backend (bukan simulasi)
+  const pindahkanSekarang = async () => {
+    if (!selectedSessionId || !pindahTujuan || memindah) return;
+    setMemindah(true);
+    try {
+      const res: any = await apiMoveQueue(selectedSessionId, pindahTujuan);
+      const tujuan = Object.entries(res?.perTujuan ?? {})
+        .map(([id, n]) => `${sessions.find((x) => x.id === id)?.name || id} (${n})`)
+        .join(', ');
+      if ((res?.dipindah ?? 0) > 0) {
+        const sisa = res.tetap ? ` ${res.tetap} pesan tetap menunggu: ${res.catatan || 'tidak ada sesi sehat'}.` : '';
+        showToast(`${res.dipindah} pesan dipindah ke ${tujuan}.${sisa}`, res.tetap ? 'info' : 'success');
+      } else {
+        showToast(res?.catatan ? `Tidak ada pesan yang dipindah: ${res.catatan}.` : 'Tidak ada pesan blast yang bisa dipindah.', 'info');
+      }
+      if (res?.status) setQueueStatus((q) => (q ? { ...q, ...res.status } : res.status));
+      setPindahTujuan(null);
+      fetchQueue();
+    } catch (e: any) {
+      showToast(e?.message || 'Gagal memindahkan antrean.', 'error');
+    } finally {
+      setMemindah(false);
+    }
+  };
+
   const fetchQueue = useCallback(async () => {
     if (!selectedSessionId) return;
     // Status jeda antrean diambil terpisah dari daftar pesan. Tanpa ini panel
@@ -617,6 +674,10 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
           autoResumeInMs: qs.autoResumeInMs ?? null,
           byStatus: qs.byStatus,
           totalMessages: qs.totalMessages,
+          koneksi: qs.koneksi ?? null,
+          tertahanKoneksi: Boolean(qs.tertahanKoneksi),
+          pindahOtomatis: qs.pindahOtomatis,
+          bisaDipindah: qs.bisaDipindah ?? qs.pendingCount ?? 0,
         });
       }
     } catch {}
@@ -1898,6 +1959,93 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
               </div>
             </div>
 
+            {/* Antrean tertahan karena sesi terputus. Sengaja terpisah dari banner
+                jeda: antrean tidak dijeda dan lanjut sendiri saat tersambung. */}
+            {queueStatus?.tertahanKoneksi && queueStatus.koneksi && (() => {
+              const k = queueStatus.koneksi;
+              const jam = new Date(k.sejak).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+              const menunggu = queueStatus.pendingCount + (queueStatus.priorityPendingCount ?? 0);
+              const judul = k.status === 'logged_out'
+                ? 'Sesi keluar dari WhatsApp (logout)'
+                : k.butuhTindakan
+                  ? 'Sesi terputus dan berhenti menyambung ulang'
+                  : 'Sesi terputus, sedang menyambung ulang';
+              const detail = k.status === 'logged_out'
+                ? 'Pindai ulang QR, atau pindahkan antrean ke nomor lain. Pesan tidak dibuang; semuanya dikirim setelah sesi tersambung.'
+                : k.butuhTindakan
+                  ? 'Sambungkan ulang, pindai ulang QR, atau pindahkan antrean ke nomor lain. Pesan tidak dibuang.'
+                  : 'Antrean lanjut sendiri sekitar 15 detik setelah tersambung. Pesan yang terputus saat jeda dikembalikan ke antrean, tidak dianggap gagal.';
+              const po = queueStatus.pindahOtomatis;
+              const jamPindah = po?.pada ? new Date(po.pada).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : null;
+              const bisaDipindah = queueStatus.bisaDipindah ?? queueStatus.pendingCount;
+              const tombol = 'inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-line-strong text-ink-soft bg-surface hover:bg-surface-alt transition cursor-pointer disabled:opacity-50';
+              return (
+                <div
+                  role="status"
+                  className={`px-3.5 sm:px-4 py-3 border-b flex items-start gap-2.5 ${
+                    k.butuhTindakan ? 'bg-clay-wash/40 border-clay-line/50' : 'bg-sea-wash/40 border-sea-line/50'
+                  }`}
+                >
+                  <WifiOff size={14} className={`shrink-0 mt-0.5 ${k.butuhTindakan ? 'text-clay-deep' : 'text-sea'}`} />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className={`text-xs font-semibold ${k.butuhTindakan ? 'text-clay-deep' : 'text-sea'}`}>
+                      {judul}
+                      <span className="font-normal text-ink-muted"> — {menunggu} pesan menunggu, sejak {jam}</span>
+                    </p>
+                    <p className="text-[11px] text-ink-muted leading-relaxed">{detail}</p>
+                    <p className="text-[11px] text-ink-muted flex items-start gap-1">
+                      <Info size={11} className="shrink-0 mt-0.5" />
+                      {k.butuhTindakan
+                        ? 'Pemilik sesi sudah diberi tahu lewat email dan webhook queue.stalled.'
+                        : `Bila belum tersambung setelah ${MENIT_NOTIFIKASI_PUTUS} menit, pemilik sesi diberi tahu lewat email dan webhook queue.stalled.`}
+                    </p>
+                    <p className="text-[11px] text-ink-muted flex items-start gap-1">
+                      <ArrowRightLeft size={11} className="shrink-0 mt-0.5" />
+                      {po?.aktif
+                        ? (!k.butuhTindakan && jamPindah
+                          ? `Pindah otomatis aktif: pesan Auto-Rotate dipindah ke nomor lain yang sehat sekitar pukul ${jamPindah} bila sesi belum tersambung.`
+                          : 'Pindah otomatis aktif: pesan Auto-Rotate dipindah ke nomor lain yang sehat dalam 1 menit (bila ada).')
+                        : 'Pindah otomatis mati; antrean menunggu nomor ini. Nyalakan di tab Auto-Rotate, atau pindahkan manual.'}
+                    </p>
+                    <div className="mt-1 flex flex-wrap gap-2">
+                      {k.status !== 'logged_out' && (
+                        <button type="button" onClick={() => void sambungkanUlang()} disabled={menyambungUlang} className={tombol}>
+                          {menyambungUlang ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                          Sambungkan ulang
+                        </button>
+                      )}
+                      {onScanUlang && (
+                        <button type="button" onClick={() => onScanUlang(selectedSessionId)} className={tombol}>
+                          <QrCode size={13} />
+                          Scan ulang QR
+                        </button>
+                      )}
+                      {bisaDipindah > 0 && (
+                        <button type="button" onClick={() => setPindahTujuan('auto')} className={tombol}>
+                          <ArrowRightLeft size={13} />
+                          Pindahkan sekarang
+                        </button>
+                      )}
+                      {!queueStatus.isPaused && (
+                        <button type="button" onClick={() => void handleToggleQueuePause()} disabled={pausingQueue} className={tombol}>
+                          {pausingQueue ? <Loader2 size={13} className="animate-spin" /> : <Pause size={13} />}
+                          Jeda antrean
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setConfirmStopAll(true)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-clay-line text-clay-deep bg-surface hover:bg-clay-wash/40 transition cursor-pointer"
+                      >
+                        <Square size={13} />
+                        Stop semua
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Penjelasan jeda: operator perlu tahu APA yang menahan dan APA yang bisa
                 dilakukan. Tanpa ini tombol "Lanjutkan" cuma tebakan. */}
             {queueStatus?.isPaused && (
@@ -2017,6 +2165,76 @@ export const RealtimeMonitor: React.FC<{ isAdmin?: boolean }> = ({ isAdmin = fal
         onConfirm={handleStopAll}
         onCancel={() => setConfirmStopAll(false)}
       />
+
+      {/* Tindakan darurat: pindahkan antrean blast sesi yang putus ke nomor lain sekarang. */}
+      <Modal
+        open={pindahTujuan !== null}
+        onClose={() => setPindahTujuan(null)}
+        title="Pindahkan antrean ke nomor lain"
+        description={<>Dari sesi <strong>{selectedSession?.name || selectedSessionId}</strong></>}
+        icon={<div className="p-2.5 rounded-md bg-sea-wash/80 text-sea border border-sea-line/60"><ArrowRightLeft className="w-5 h-5" /></div>}
+        size="md"
+        busy={memindah}
+        footer={
+          <>
+            <button type="button" onClick={() => setPindahTujuan(null)} disabled={memindah} className="px-4 py-2 bg-surface-alt text-ink-soft rounded-md text-xs font-semibold transition disabled:opacity-50">
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={() => void pindahkanSekarang()}
+              disabled={memindah || !pindahTujuan}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-semibold bg-pine text-white hover:opacity-90 transition disabled:opacity-50"
+            >
+              {memindah && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Pindahkan {queueStatus?.bisaDipindah ?? queueStatus?.pendingCount ?? 0} pesan
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-ink-muted leading-relaxed">
+            Pesan blast yang menunggu di sesi ini dipindah sekarang, tanpa menunggu sesi tersambung. Penerima akan menerima pesan dari nomor tujuan.
+          </p>
+          <ul className="text-[11px] text-ink-muted leading-relaxed list-disc pl-4 space-y-0.5">
+            <li>Balasan chatbot dan operator ({queueStatus?.priorityPendingCount ?? 0} pesan) <strong className="text-ink-soft">tidak</strong> ikut: percakapan tetap dari nomor ini.</li>
+            <li>Guard anti-ban nomor tujuan tetap berlaku (kuota kontak baru, jam kirim, jeda). Pesan bisa tertahan di sana.</li>
+            <li>Pesan yang sedang diproses ikut dipindah setelah dikembalikan ke antrean.</li>
+          </ul>
+          <fieldset className="space-y-1.5">
+            <legend className="text-xs font-semibold text-ink mb-1">Nomor tujuan</legend>
+            {[{ id: 'auto', name: 'Auto-Rotate', ket: 'Disebar ke nomor sehat di pool, mengikuti sticky session dan strategi rotasi.', ok: true },
+              ...sessions
+                .filter((x) => x.id !== selectedSessionId)
+                .map((x) => ({
+                  id: x.id,
+                  name: x.name,
+                  ket: x.status === 'connected' ? `+${x.phone}` : `+${x.phone}, sedang tidak tersambung`,
+                  ok: x.status === 'connected',
+                })),
+            ].map((o) => (
+              <label
+                key={o.id}
+                className={`flex items-start gap-2.5 rounded-md border px-3 py-2 ${o.ok ? 'cursor-pointer hover:border-line-strong' : 'opacity-50 cursor-not-allowed'} ${pindahTujuan === o.id ? 'border-pine bg-pine-wash/30' : 'border-line'}`}
+              >
+                <input
+                  type="radio"
+                  name="pindah-tujuan"
+                  value={o.id}
+                  checked={pindahTujuan === o.id}
+                  disabled={!o.ok || memindah}
+                  onChange={() => setPindahTujuan(o.id)}
+                  className="mt-0.5 text-pine focus:ring-pine"
+                />
+                <span className="min-w-0">
+                  <span className="block font-semibold text-ink">{o.name}</span>
+                  <span className="block text-[11px] text-ink-muted">{o.ket}</span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        </div>
+      </Modal>
 
       {/* Bypass darurat kuota kontak baru */}
       <Modal

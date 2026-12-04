@@ -144,6 +144,15 @@ export const bypassKontakBaruSchema = z.object({
   message: 'jam (1-24) wajib diisi saat menyalakan bypass',
 });
 
+/**
+ * POST /sessions/:id/queue/move: pindahkan antrean blast ke sesi lain.
+ * `targetSessionId: 'auto'` = disebar lewat aturan Auto-Rotate.
+ */
+export const pindahAntreanSchema = z.object({
+  targetSessionId: z.string().min(1).max(128),
+  batchId: z.string().min(1).max(128).optional().nullable(),
+}).strict();
+
 /** POST /sessions/:id/kontak-dikenal: cek status dikenal sejumlah nomor. */
 export const kontakDikenalSchema = z.object({
   nomor: z.array(z.string().min(3).max(32)).min(1).max(1000),

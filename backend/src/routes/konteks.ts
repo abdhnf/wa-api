@@ -10,7 +10,8 @@ import { config } from '../config.js';
 import { SessionManager } from '../session-manager.js';
 import { BaileysEngine } from '../engine/BaileysEngine.js';
 import { rateLimitHook, getClientIp } from '../security.js';
-import { insertApiLog, setStatusChangeListener, getSessionOwnerId } from '../db.js';
+import { insertApiLog, setStatusChangeListener, getSessionOwnerId, getUserById, listSessions } from '../db.js';
+import { kirimEmailAntreanTertahan } from '../notifikasi-email.js';
 import { saringParams } from '../audit-params.js';
 import { prosesPesanMasuk, setPengirimBalasan, setPenyelesaiLid } from '../inbound-pipeline.js';
 import { setPenandaBaca } from '../chatbot.js';
@@ -271,6 +272,11 @@ const statusTerakhir = new Map<string, { status: string; pada: number }>();
 const JEDA_MINIMUM_STATUS_MS = 30_000;
 
 engine.onSessionStatusCallback = (sessionId, status, reason) => {
+  // Antrean mencatat SETIAP perubahan (tanpa penyaringan di bawah): banner
+  // "tertahan karena sesi terputus" butuh waktu awal putus yang tepat.
+  try {
+    manager.catatStatusKoneksi(sessionId, status, reason ?? null);
+  } catch {}
   const owner = getSessionOwnerId(sessionId);
   if (!owner) return;
 
@@ -287,6 +293,66 @@ engine.onSessionStatusCallback = (sessionId, status, reason) => {
     owner,
     { sessionId, status, reason: reason ?? null, occurredAt: new Date(sekarang).toISOString() },
     { sessionId },
+  );
+};
+
+// Antrean tertahan karena sesi terputus -> webhook `queue.stalled` + email ke
+// pemilik sesi. Penjaga antrean memanggil ini sekali per kejadian putus:
+// langsung bila sesi butuh tindakan, atau setelah 30 menit menyambung ulang.
+manager.onAntreanTertahan = (info) => {
+  const owner = getSessionOwnerId(info.sessionId, '');
+  if (!owner) return;
+  pancarkanEvent(
+    'queue.stalled',
+    owner,
+    {
+      sessionId: info.sessionId,
+      status: info.koneksi.status,
+      reason: info.koneksi.alasan,
+      needsAction: info.koneksi.butuhTindakan,
+      since: new Date(info.koneksi.sejak).toISOString(),
+      pending: info.menunggu,
+      pendingPriority: info.menungguPrioritas,
+      batchIds: info.batchIds,
+    },
+    { sessionId: info.sessionId },
+  );
+  const user = getUserById(owner);
+  if (!user?.email) return;
+  const sesi = listSessions().find((s) => s.id === info.sessionId);
+  void kirimEmailAntreanTertahan({
+    email: user.email,
+    namaPenerima: user.name,
+    namaSesi: sesi?.name || info.sessionId,
+    sessionId: info.sessionId,
+    status: info.koneksi.status,
+    butuhTindakan: info.koneksi.butuhTindakan,
+    sejak: new Date(info.koneksi.sejak),
+    menunggu: info.menunggu,
+    jumlahBroadcast: info.batchIds.length,
+  });
+};
+
+// Antrean dipindah ke sesi lain (otomatis lewat switch Auto-Rotate, atau
+// manual lewat tombol darurat). Dikirim ke pemilik sesi asal.
+manager.onAntreanDipindah = (hasil) => {
+  const owner = getSessionOwnerId(hasil.dari, '');
+  if (!owner) return;
+  pancarkanEvent(
+    'queue.moved',
+    owner,
+    {
+      fromSessionId: hasil.dari,
+      cause: hasil.sebab,
+      moved: hasil.dipindah,
+      byTarget: hasil.perTujuan,
+      remaining: hasil.tetap,
+      remainingPriority: hasil.tetapPrioritas,
+      batchIds: hasil.batchIds,
+      note: hasil.catatan,
+      at: new Date().toISOString(),
+    },
+    { sessionId: hasil.dari },
   );
 };
 
