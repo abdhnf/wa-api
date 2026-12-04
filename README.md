@@ -195,6 +195,9 @@ NODE_ENV=production
 
 # JWT Security Secret (Gunakan openssl rand -hex 32)
 JWT_SECRET=your_jwt_secret_hex_key_here
+# Opsional: kunci layanan baca-saja (min. 32 karakter) untuk sinkron status broadcast
+# dashboard dari server (GET /api/v1/service/batches/:id/summary, header X-Service-Key).
+SERVICE_READ_KEY=
 
 # Storage Paths
 DB_PATH=./data/wa.db

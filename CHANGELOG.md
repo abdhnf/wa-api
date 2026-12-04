@@ -58,6 +58,16 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/) dan
 - Live Monitor: status "Bypass" di baris Kuota kontak baru, tombol "Bypass darurat…" di dialog
   detail dan di banner jeda kuota kontak baru, dialog pilih lama/cakupan/alasan, "Matikan sekarang".
 
+## [Unreleased] — kunci layanan baca-saja untuk sinkron broadcast dashboard
+
+### Added
+
+- `GET /api/v1/service/batches/:batchId/summary` dengan header `X-Service-Key`
+  (env `SERVICE_READ_KEY`, min. 32 karakter). Isinya sama dengan summary batch
+  ditambah `ownerUserId`. Kunci ini bukan kunci admin: tidak mengisi
+  `apiKeyUser` sehingga rute lain menolaknya. Env kosong = rute membalas 404.
+  Dipakai command `wa:sinkron-broadcast` di wa-broadcast-dashboard.
+
 ## [Unreleased] — chatbot pakai template, audit chatbot & webhook, tata ulang halaman
 
 ### Added

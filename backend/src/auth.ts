@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { getUserByApiKey, getUserById } from './db.js';
 import type { UserRecord } from './types.js';
@@ -75,4 +76,32 @@ export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
     return reply.code(403).send({ error: 'Butuh role admin' });
   }
   req.apiKeyUser = user;
+}
+
+/**
+ * Kunci layanan BACA-SAJA untuk integrasi server (mis. command
+ * `wa:sinkron-broadcast` di dashboard yang berjalan dari cron, tanpa browser
+ * dan tanpa API key pengguna).
+ *
+ * Bukan kunci admin: hanya dipasang pada rute yang memang dibuka untuk layanan
+ * (`GET /service/batches/:id/summary`), dan tidak mengisi `req.apiKeyUser`
+ * sehingga rute lain tetap menolaknya. Kosong/terlalu pendek = fitur mati (404,
+ * supaya keberadaan rute tidak terbaca).
+ */
+const PANJANG_MIN_KUNCI_LAYANAN = 32;
+
+export function kunciLayananAktif(): string | null {
+  const k = (process.env.SERVICE_READ_KEY || '').trim();
+  return k.length >= PANJANG_MIN_KUNCI_LAYANAN ? k : null;
+}
+
+export async function requireServiceKey(req: FastifyRequest, reply: FastifyReply) {
+  const harapan = kunciLayananAktif();
+  if (!harapan) return reply.code(404).send({ error: 'Not Found' });
+  const diberikan = String(req.headers['x-service-key'] ?? '');
+  const a = Buffer.from(diberikan);
+  const b = Buffer.from(harapan);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return reply.code(401).send({ error: 'X-Service-Key tidak valid' });
+  }
 }

@@ -7,7 +7,7 @@
  */
 
 import { validatePhoneFormat } from '../session-manager.js';
-import { requireJwt, requireAuth } from '../auth.js';
+import { requireJwt, requireAuth, requireServiceKey } from '../auth.js';
 import { db, getUserById, ringkasanBatch } from '../db.js';
 import { tolakSesi, idSesiMilik, tolakBatch } from '../kepemilikan.js';
 import { catatNilaiSebelum } from './konteks.js';
@@ -558,6 +558,25 @@ export function daftarkanRuteSessions(app: FastifyInstance): void {
       isPaused: jeda.isPaused,
       pauseReason: jeda.reason ?? null,
       sesiTertahan: manager.sesiTertahanUntukBatch(batchId),
+    });
+  });
+
+  // Versi layanan (kunci baca-saja SERVICE_READ_KEY) untuk sinkron server
+  // dashboard. `ownerUserId` = pemilik batch menurut baris pesan pertamanya;
+  // pemanggil WAJIB mencocokkannya dengan pemilik broadcast di sisinya sebelum
+  // memakai hasilnya, supaya batchId yang salah tidak menimpa broadcast lain.
+  app.get('/api/v1/service/batches/:batchId/summary', { preHandler: requireServiceKey }, async (req, reply) => {
+    const { batchId } = req.params as { batchId: string };
+    const ringkasan = ringkasanBatch(batchId);
+    const jeda = manager.isBatchPaused(batchId);
+    const pemilik = db.prepare('SELECT user_id FROM messages WHERE batch_id = ? LIMIT 1').get(batchId) as
+      | { user_id?: string | null }
+      | undefined;
+    return reply.send({
+      ...ringkasan,
+      ownerUserId: pemilik?.user_id ?? null,
+      isPaused: jeda.isPaused,
+      pauseReason: jeda.reason ?? null,
     });
   });
 
